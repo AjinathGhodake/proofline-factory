@@ -145,6 +145,7 @@ class LLM:
         self.last_loop_cut = 0
         self.beat = None  # set by the orchestrator: heartbeat callback during long calls
         self._start_lock = threading.Lock()
+        self.slow: dict[str, int] = {}
         self._started: set[str] = set()
 
     # -- routing
@@ -190,6 +191,7 @@ class LLM:
                 try:
                     r = self._call(ref, messages, mt, temp, tag, has_fallback=i < len(refs) - 1)
                     self.breaker[ref] = [0, 0]
+                    self._note_speed(ref, r, has_fallback=i < len(refs) - 1)
                     return r
                 except (EgressBlocked, DeadlineHit):
                     raise
@@ -201,8 +203,8 @@ class LLM:
                     continue
                 except LLMError as e:
                     last = e
-                    if str(e).startswith(("http 401", "http 403")):  # wrong key: it will not fix itself mid-run
-                        self.breaker[ref] = [0, time.time() + 3600]
+                    if str(e).startswith(("http 401", "http 402", "http 403")):  # wrong key or no credit left:
+                        self.breaker[ref] = [0, time.time() + 3600]           # it will not fix itself mid-run
                         if self.ev:
                             self.ev.emit("llm.key_rejected", model=ref, error=str(e)[:200])
                         continue
@@ -260,6 +262,27 @@ class LLM:
                     return
                 self._beat(f"starting {ep['name']} model server")
                 time.sleep(3)
+
+    def _note_speed(self, ref: str, r, has_fallback: bool):
+        """A model that is slower than its endpoint's min_tok_s on `slow_calls` replies in a row (replies of at
+        least 150 tokens) is skipped for `demote_s` seconds, so calls go to the next model in the chain; it is
+        tried again afterwards. Never demotes the last usable model."""
+        ep = self.endpoints.get(ref.split("/", 1)[0]) or {}
+        floor = float(ep.get("min_tok_s") or self.m.get("min_tok_s") or 0)
+        if not floor or getattr(r, "cached", False) or (r.completion_tokens or 0) < 150 or not r.latency:
+            return
+        speed = r.completion_tokens / r.latency
+        slow = self.slow.setdefault(ref, 0)
+        if speed >= floor:
+            self.slow[ref] = 0
+            return
+        self.slow[ref] = slow + 1
+        if self.slow[ref] >= int(ep.get("slow_calls") or self.m.get("slow_calls") or 2) and has_fallback:
+            cool = float(ep.get("demote_s") or self.m.get("demote_s") or 300)
+            self.breaker[ref] = [0, time.time() + cool]
+            self.slow[ref] = 0
+            if self.ev:
+                self.ev.emit("llm.slow_demoted", model=ref, tok_s=round(speed, 1), floor=floor, cool_s=round(cool))
 
     def _beat(self, note: str):
         if self.beat:
@@ -454,7 +477,7 @@ class LLM:
                         daily = any(k in detail.lower() for k in ("per-day", "per day", "daily", "quota"))
                         raise RateLimited(f"{ref}: {err}", 3600.0 if daily else max(120.0, ra_s or 0))
                     self.limiter.throttle()
-                elif e.code in (400, 401, 403, 404, 413, 422):
+                elif e.code in (400, 401, 402, 403, 404, 413, 422):
                     self._log(model=ref, tag=tag, ok=False, error=err, attempt=attempt + 1)
                     self.note_outcome(False)
                     raise LLMError(err)

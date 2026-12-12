@@ -542,7 +542,24 @@ function twoStep(btn, label, armed, path) {
 }
 twoStep($('b-stop'), '■ Stop factory', 'Really stop? Click again', '/api/stop');
 twoStep($('b-restart'), '↻ Restart fresh', 'Really restart fresh? Click again', '/api/restart');
-twoStep($('b-retry'), '⟲ Retry failed tasks', 'Retry them and carry on? Click again', '/api/retry');
+// retry: two clicks; if this run already told the scoreboard it is done, two more, with the cost spelled out
+let doneAt = null;
+(() => {
+  const btn = $('b-retry'); let step = 0, timer = null;
+  const reset = () => { step = 0; clearTimeout(timer); timer = null; btn.classList.remove('danger'); btn.textContent = '⟲ Retry failed tasks'; };
+  const arm = label => { btn.textContent = label; btn.classList.add('danger'); clearTimeout(timer); timer = setTimeout(reset, 6000); };
+  btn.onclick = async () => {
+    if (step === 0) { step = 1; arm('Retry them and carry on? Click again'); return; }
+    if (step === 1 && doneAt) {
+      step = 2; arm('Yes, clear our finish time and retry');
+      const m = $('m-start'); m.className = 'msg err';
+      m.textContent = `This run already reported done at ${clock(doneAt)}; retrying clears that finish time on the scoreboard.`;
+      return;
+    }
+    const clear = step === 2; reset();
+    act('/api/retry', clear ? {clear_finish: true} : {}, 'm-start', btn);
+  };
+})();
 $('b-answer').onclick = async () => { if (await act('/api/answer', {text: $('ask-a').value}, 'm-answer', $('b-answer'))) { $('ask-a').value = ''; clearDrafts(['ask-a']); } };
 $('b-story').onclick = async () => { if (await act('/api/story', {text: $('f-story').value}, 'm-story', $('b-story'))) { $('f-story').value = ''; clearDrafts(['f-story']); } };
 function twelve(hm) {
@@ -563,6 +580,7 @@ function renderControl(c, human) {
   $('b-start').disabled = c.running || c.stopping;
   if (!$('b-stop').classList.contains('danger')) $('b-stop').disabled = !c.running || c.stopping;
   $('b-restart').disabled = !!c.stopping;
+  doneAt = c.reported_done_at || null;
   const failed = lastTasks.filter(t => ['blocked', 'failed', 'reverted'].includes(t.status)).map(t => t.id);
   if (!$('b-retry').classList.contains('danger')) {
     $('b-retry').disabled = !!c.stopping || !failed.length;

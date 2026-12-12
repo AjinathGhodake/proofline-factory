@@ -635,3 +635,28 @@ def test_retry_failed_refuses_without_failed_tasks(tmp_path):
         assert code == 409 and "no failed" in res["error"]
     finally:
         srv.shutdown()
+
+
+def test_retry_after_reported_done_needs_extra_confirm(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    (tmp_path / "BRIEF.md").write_text("Build it.")
+    (tmp_path / "target" / ".git").mkdir(parents=True)
+    rd = tmp_path / "run"
+    rd.mkdir()
+    (rd / "state.json").write_text(json.dumps({"phase": "done", "hard_stop": 0, "tasks": [{"id": "T02", "status": "blocked"}]}))
+    from proofline.evidence import Evidence
+    Evidence(rd, quiet=True).emit("floor.done", http=202)
+    srv.control.cfg.setdefault("report", {}).setdefault("floor", {})["url"] = "http://127.0.0.1:9/v1/events"
+    asked = []
+    srv.control.run_cmd = lambda fresh: asked.append(fresh) or ["/bin/sleep", "30"]
+    try:
+        with urllib.request.urlopen(base + "/api/snapshot") as r:
+            assert json.loads(r.read())["control"]["reported_done_at"]
+        code, res = _post(base, "/api/retry", {})
+        assert code == 409 and res.get("needs_confirm") and "clears that finish time" in res["error"]
+        assert json.loads((rd / "state.json").read_text())["tasks"][0]["status"] == "blocked" and not asked
+        code, res = _post(base, "/api/retry", {"clear_finish": True})
+        assert code == 200, res
+    finally:
+        srv.control.stop_for_tests()
+        srv.shutdown()

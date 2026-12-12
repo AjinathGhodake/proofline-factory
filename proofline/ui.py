@@ -406,6 +406,7 @@ class Control:
         except OSError:
             log = []
         return {"running": running, "since": since if running else None, "log": log, "stopping": self.stopping,
+                "reported_done_at": self.reported_done_at(),
                 "setup": {"gh_repo": self.cfg["cr"].get("gh_repo"), "hard_stop": r.get("hard_stop"),
                           "floor_url": (self.cfg.get("report") or {}).get("floor", {}).get("url"),
                           "brief_chars": len(brief.read_text(errors="replace")) if brief and brief.exists() else 0,
@@ -710,6 +711,24 @@ class Control:
 
     FAILED = ("blocked", "failed", "reverted")
 
+    def reported_done_at(self) -> float | None:
+        """When this run told the scoreboard it is done (floor.done in events.jsonl), if the scoreboard is on.
+        Reopening such a run sends `working` again, which clears our finish time and rank there."""
+        if not ((self.cfg.get("report") or {}).get("floor") or {}).get("url"):
+            return None
+        try:
+            with open(Path(self.cfg["run"]["run_dir"]) / "events.jsonl", "rb") as fh:
+                last = None
+                for ln in fh:
+                    if b'"floor.done"' in ln:
+                        try:
+                            last = float(json.loads(ln).get("ts") or 0) or None
+                        except ValueError:
+                            pass
+                return last
+        except OSError:
+            return None
+
     def retry_failed(self, b=None):
         """Give every failed task a new set of tries and carry on from where the run stopped (never --fresh).
         Passed work stays on main; tasks replaced by a newer story (stale) stay as they are."""
@@ -719,6 +738,11 @@ class Control:
         ids = [t.get("id") for t in st.get("tasks", []) if t.get("status") in self.FAILED]
         if not ids:
             return 409, {"error": "no failed tasks to retry"}
+        done_at = self.reported_done_at()
+        if done_at and not (b or {}).get("clear_finish") is True:
+            when = time.strftime("%I:%M %p", time.localtime(done_at)).lstrip("0")
+            return 409, {"needs_confirm": True, "error": f"This run already reported done at {when}; retrying clears "
+                                                        "that finish time on the scoreboard"}
         if not self.cfg["run"].get("hard_stop") and not self.cfg["run"].get("budget_minutes"):
             return 400, {"error": "set a freeze time first"}
         new_stop = hard_stop_ts(self.cfg, time.time())

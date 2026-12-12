@@ -111,3 +111,69 @@ HTTPServer(("127.0.0.1", {port}), H).serve_forever()
     finally:
         import subprocess
         subprocess.run(["pkill", "-f", str(srv)])
+
+
+def big_server(hits, code=200, tokens=400):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            hits.append(code)
+            if code != 200:
+                body = b'{"error":{"message":"Insufficient credits"}}'
+            else:
+                body = json.dumps({"choices": [{"message": {"content": "x " * tokens}}],
+                                   "usage": {"prompt_tokens": 10, "completion_tokens": tokens}}).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+def cfg_for(a, b, **fast):
+    return {"models": {"endpoints": [{"name": "fast", "base_url": f"http://127.0.0.1:{a.server_port}/v1", **fast},
+                                    {"name": "event", "base_url": f"http://127.0.0.1:{b.server_port}/v1"}],
+                       "roles": {"edit": ["fast/m", "event/q"]}, "max_concurrency": 1, "retries": 2,
+                       "retries_before_fallback": 1, "timeout_s": 5, "temperature": 0.1, "max_tokens": 50,
+                       "context_tokens": 8000}}
+
+
+def test_slow_model_is_demoted_after_two_slow_replies(tmp_path):
+    hits_a, hits_b = [], []
+    a, b = big_server(hits_a), big_server(hits_b)
+    llm = LLM(cfg_for(a, b, min_tok_s=10_000_000, slow_calls=2, demote_s=300), tmp_path)  # every reply counts as slow
+    for i in range(3):
+        llm.chat("edit", [{"role": "user", "content": f"q{i}"}])
+    assert len(hits_a) == 2 and len(hits_b) == 1  # third call skipped the slow model
+    assert llm.breaker["fast/m"][1] - time.time() > 250
+    for s in (a, b):
+        s.shutdown()
+
+
+def test_fast_model_is_kept(tmp_path):
+    hits_a, hits_b = [], []
+    a, b = big_server(hits_a), big_server(hits_b)
+    llm = LLM(cfg_for(a, b, min_tok_s=1), tmp_path)
+    for i in range(3):
+        llm.chat("edit", [{"role": "user", "content": f"q{i}"}])
+    assert len(hits_a) == 3 and not hits_b
+    for s in (a, b):
+        s.shutdown()
+
+
+def test_no_credit_402_skips_model_for_an_hour(tmp_path):
+    hits_a, hits_b = [], []
+    a, b = big_server(hits_a, code=402), big_server(hits_b)
+    llm = LLM(cfg_for(a, b), tmp_path)
+    r = llm.chat("edit", [{"role": "user", "content": "q"}])
+    assert r.model == "event/q" and hits_a == [402]  # not retried
+    assert llm.breaker["fast/m"][1] - time.time() > 3000
+    llm.chat("edit", [{"role": "user", "content": "q2"}])
+    assert hits_a == [402]
+    for s in (a, b):
+        s.shutdown()
