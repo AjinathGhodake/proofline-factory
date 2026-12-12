@@ -181,6 +181,11 @@ class Reporter:
         if not enabled(self.cfg):
             return
         try:
+            st = read_json(Path(self.cfg["run"]["run_dir"]) / "state.json", {}) or {}
+            if not st.get("started_at"):
+                return  # no run has started (or it crashed before starting): never tell the board we are working
+            if time.time() > float(st.get("hard_stop") or 0) + 60:
+                return  # past this run's freeze: a "working" now would clear the finish we already reported
             hb = snapshot(self.cfg)
             if hb["status"] == "done":
                 return  # `done` is sent once by the orchestrator (send_done); a later "working" would clear it

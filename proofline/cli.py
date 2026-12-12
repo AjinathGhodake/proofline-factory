@@ -64,6 +64,13 @@ def cmd_doctor(a):
     if (repo / ".git").exists():
         dirty = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True).stdout.strip()
         _check(not dirty, "repo working tree clean", "dirty files will be part of the first commit" if dirty else "", critical=False)
+    if r.get("hard_stop"):  # a run started after its freeze can only do harm (it reports "working" to the board)
+        from .config import hard_stop_ts, ConfigError
+        try:
+            hs = hard_stop_ts(cfg, time.time())
+            ok &= _check(True, f"freeze time ahead: {time.strftime('%I:%M %p', time.localtime(hs))}")
+        except ConfigError as e:
+            ok &= _check(False, "freeze time ahead", str(e))
     brief = r.get("brief")
     ok &= _check(bool(brief and Path(brief).exists() and Path(brief).read_text().strip()), "brief file present",
                  brief or "run.brief not set")

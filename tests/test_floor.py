@@ -31,7 +31,8 @@ def write_run(rd, phase="tasks"):
         "phase": phase, "tasks": [{"id": "T01", "title": "Add list endpoint", "status": "passed"},
                                   {"id": "T02", "title": "Add list screen", "status": "running", "attempts": 2},
                                   {"id": "T03", "title": "old", "status": "superseded"}],
-        "last_green_tests": {"passed": 41, "failed": 3, "errors": 0}}))
+        "last_green_tests": {"passed": 41, "failed": 3, "errors": 0},
+        "started_at": time.time() - 60, "hard_stop": time.time() + 3600}))  # a live run, before its freeze
     (rd / "llm_calls.jsonl").write_text("\n".join(json.dumps(r) for r in [
         {"model": "shared/qwen-coder", "prompt_tokens": 100, "completion_tokens": 20},
         {"model": "shared/qwen-coder", "prompt_tokens": 50, "completion_tokens": 5},
@@ -140,3 +141,25 @@ def test_standby_beats_until_the_run_reports(tmp_path, monkeypatch):
     assert hb["status"] == "working" and hb["now"].startswith("Factory online") and hb["human_interventions"] == 0
     assert fl.run_active(cfg) and calls["n"] < 200
     srv.shutdown()
+
+
+def test_reporter_silent_without_a_started_run_or_after_the_freeze(tmp_path, monkeypatch):
+    import json as _json
+    import time as _t
+    from proofline import floor as fl
+    sent = []
+    monkeypatch.setattr(fl, "post", lambda cfg, body: sent.append(body.get("type")) or 202)
+    rd = tmp_path / "run"
+    rd.mkdir()
+    cfg = {"run": {"run_dir": str(rd), "repo": str(tmp_path)},
+           "report": {"floor": {"url": "http://x/v1/events", "token": "t", "interval_s": 0}}}
+    rep = fl.Reporter(cfg)
+    rep.tick()
+    assert sent == []  # empty run dir: a fresh start that never really started
+    (rd / "state.json").write_text(_json.dumps({"phase": "baseline", "started_at": _t.time() - 600,
+                                                "hard_stop": _t.time() - 300}))
+    rep.tick()
+    assert sent == []  # past its freeze: would clear the reported finish
+    (rd / "state.json").write_text(_json.dumps({"phase": "baseline", "started_at": _t.time(), "hard_stop": _t.time() + 3600}))
+    rep.tick()
+    assert "pipeline" in sent  # a real, live run still reports

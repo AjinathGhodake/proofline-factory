@@ -104,6 +104,12 @@ def effective_margins(cfg: dict, total_min: float) -> dict:
     return m
 
 
+def _tag_prefix(ctx) -> str:
+    """Checkpoint and final tags live under run.tag_prefix (default "proofline"), so a second run on another branch
+    never overwrites the first run's evidence tags."""
+    return str(ctx.cfg["run"].get("tag_prefix") or "proofline").strip("/")
+
+
 def adopt_config_freeze(ctx) -> bool:
     """On resume, the freeze time in the CURRENT config wins over the one saved when the run started, as long as
     it is still ahead: a corrected freeze must not leave a resumed run finalizing at the old, past time."""
@@ -115,6 +121,11 @@ def adopt_config_freeze(ctx) -> bool:
     except Exception:  # the configured time has passed too: keep what the run had
         return False
     if abs(new - float(st.get("hard_stop") or 0)) < 30:
+        m = effective_margins(ctx.cfg, (new - st["started_at"]) / 60)
+        if m != st.get("margins"):  # same freeze, new end-of-run margins in the config: use them
+            st["margins"] = m
+            ctx.ev.emit("run.margins_updated", margins_min=m)
+            return True
         return False
     old = st.get("hard_stop")
     st["hard_stop"] = new
@@ -482,13 +493,13 @@ def checkpoint(ctx: Ctx, verified: bool = False) -> bool:
             ctx.save()
             return False
     st["cp_n"] += 1
-    tag = f"proofline/cp-{st['cp_n']}"
+    tag = f"{_tag_prefix(ctx)}/cp-{st['cp_n']}"
     ctx.git.tag(tag)
     st.update(last_green_sha=head, last_green_tag=tag, last_green_at=time.time(), passed_since_cp=0)
     ctx.ev.emit("checkpoint.green", tag=tag, sha=head)
     _cr_progress(ctx, green=True)
     if ctx.cfg["run"]["push"]:
-        ok, err = ctx.git.push(ctx.cfg["run"]["remote"])
+        ok, err = ctx.git.push(ctx.cfg["run"]["remote"], _tag_prefix(ctx))
         ctx.ev.emit("checkpoint.push", ok=ok, error=err)
     ctx.save()
     try:
@@ -600,8 +611,8 @@ def phase_final(ctx: Ctx, watcher):
         full = gates.run_tests(ctx)
         reg = gates.regressions(st["baseline"], full, st.get("stale_tests", []))
     _cr_progress(ctx, green=not reg)
-    ctx.git.tag("proofline/final")
-    st["final"] = {"sha": ctx.git.head(), "tag": "proofline/final", "regressions": reg,
+    ctx.git.tag(f"{_tag_prefix(ctx)}/final")
+    st["final"] = {"sha": ctx.git.head(), "tag": f"{_tag_prefix(ctx)}/final", "regressions": reg,
                    "tests": {k: full.get(k) for k in ("passed", "failed", "errors", "skipped", "code", "parsed",
                                                        "duration", "cmd", "failing")}}
     ctx.ev.emit("final.gate", result=gates.summarize(full), regressions=len(reg), sha=st["final"]["sha"])
@@ -635,7 +646,7 @@ def phase_report(ctx: Ctx, watcher=None):
     except Exception as e:  # the report files still exist on disk even if the commit fails
         print(f"evidence commit FAILED: {e}", flush=True)
     if ctx.cfg["run"]["push"]:
-        ok, err = ctx.git.push(ctx.cfg["run"]["remote"])
+        ok, err = ctx.git.push(ctx.cfg["run"]["remote"], _tag_prefix(ctx))
         print(f"push: {'ok' if ok else 'FAILED ' + err}", flush=True)
     code = floor.send_done(ctx.cfg, f"{r['verdict']}: {r['tasks_done']}/{r['tasks_total']} tasks, "
                                     f"{len(st.get('crs', []))} new stories, tests "

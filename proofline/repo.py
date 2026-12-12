@@ -80,10 +80,10 @@ class Git:
     def tag(self, name: str, sha: str | None = None):
         self("tag", "-f", name, *([sha] if sha else []))
 
-    def push(self, remote: str) -> tuple[bool, str]:
+    def push(self, remote: str, tag_prefix: str = "proofline") -> tuple[bool, str]:
         try:
             self("push", "-q", remote, "HEAD", timeout=120)
-            self("push", "-q", "-f", remote, "refs/tags/proofline/*:refs/tags/proofline/*", timeout=120, check=False)
+            self("push", "-q", "-f", remote, f"refs/tags/{tag_prefix}/*:refs/tags/{tag_prefix}/*", timeout=120, check=False)
             return True, ""
         except (GitError, subprocess.TimeoutExpired) as e:
             return False, str(e)[:300]
