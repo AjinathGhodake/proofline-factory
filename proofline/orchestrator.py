@@ -104,6 +104,27 @@ def effective_margins(cfg: dict, total_min: float) -> dict:
     return m
 
 
+def adopt_config_freeze(ctx) -> bool:
+    """On resume, the freeze time in the CURRENT config wins over the one saved when the run started, as long as
+    it is still ahead: a corrected freeze must not leave a resumed run finalizing at the old, past time."""
+    st, hs = ctx.state, ctx.cfg["run"].get("hard_stop")
+    if not hs or st.get("phase") in ("report", "done") or not st.get("started_at"):
+        return False
+    try:
+        new = hard_stop_ts(ctx.cfg, time.time())
+    except Exception:  # the configured time has passed too: keep what the run had
+        return False
+    if abs(new - float(st.get("hard_stop") or 0)) < 30:
+        return False
+    old = st.get("hard_stop")
+    st["hard_stop"] = new
+    st["margins"] = effective_margins(ctx.cfg, (new - st["started_at"]) / 60)
+    if st.get("phase") == "final" and not st.get("final"):
+        st["phase"] = "tasks" if st.get("tasks") else "spec"
+    ctx.ev.emit("run.freeze_updated", old=clock(old) if old else None, new=clock(new))
+    return True
+
+
 def _start(ctx: Ctx):
     cfg, st = ctx.cfg, ctx.state
     started = time.time()
@@ -653,6 +674,7 @@ def run(cfg: dict) -> int:
     else:
         st["restarts"] = st.get("restarts", 0) + 1
         ctx.ev.emit("run.resume", phase=st["phase"], restarts=st["restarts"])
+        adopt_config_freeze(ctx)
         ctx.save()
     if st.get("restarts", 0) >= 4 and st["phase"] not in ("final", "report", "done"):
         ctx.ev.emit("run.restart_guard", phase=st["phase"], restarts=st["restarts"])

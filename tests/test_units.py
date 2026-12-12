@@ -449,3 +449,21 @@ def test_blocked_tasks_keep_retrying_up_to_the_limit():
         rounds += 1
         st["tasks"][0]["status"] = "blocked"  # failed again
     assert rounds == 3 and st["tasks"][0]["retries"] == 3
+
+
+def test_resume_adopts_a_corrected_freeze_time():
+    import time as _t
+    import datetime as _dt
+    from types import SimpleNamespace
+    from proofline.orchestrator import adopt_config_freeze
+    ev = []
+    later = (_dt.datetime.now() + _dt.timedelta(hours=1)).strftime("%H:%M")
+    st = {"phase": "spec", "started_at": _t.time() - 120, "hard_stop": _t.time() - 60}
+    ctx = SimpleNamespace(state=st, cfg={"run": {"hard_stop": later, "stop_new_tasks_min": 10, "final_gate_min": 6,
+                                                 "force_finalize_min": 3}},
+                          ev=SimpleNamespace(emit=lambda k, **d: ev.append(k)))
+    assert adopt_config_freeze(ctx) is True and st["hard_stop"] > _t.time() + 3000 and ev == ["run.freeze_updated"]
+    assert adopt_config_freeze(ctx) is False  # already current
+    st["phase"] = "done"
+    st["hard_stop"] = 0
+    assert adopt_config_freeze(ctx) is False  # a finished run is never reopened this way

@@ -240,6 +240,10 @@ def test_set_yaml_values_keeps_the_rest():
 def _control_env(tmp_path):
     cfgp = tmp_path / "factory.yaml"
     text = EXAMPLE.read_text().replace("repo: ../target", "repo: ./target").replace("inbox: ~/proofline-inbox", "inbox: ./inbox")
+    import datetime as _dt
+    import re as _re
+    later = (_dt.datetime.now() + _dt.timedelta(hours=1)).strftime("%H:%M")  # never a freeze in the past
+    text = _re.sub(r'(hard_stop:\s*)"?\d{1,2}:\d{2}"?', lambda m: m.group(1) + f'"{later}"', text, count=1)
     cfgp.write_text(text.replace("  # author_name", "  run_dir: ./run\n  # author_name", 1))
     cfg = config_mod.load(cfgp)
     srv = ui.make_server(cfg, host="127.0.0.1", port=0)
