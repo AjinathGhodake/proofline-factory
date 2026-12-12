@@ -742,3 +742,36 @@ def test_task_code_tests_and_requirements(tmp_path):
         assert _get(base, "/api/task?id=T01", header=False)[0] == 403
     finally:
         srv.shutdown()
+
+
+def test_retry_one_task_leaves_other_failed_tasks(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    (tmp_path / "BRIEF.md").write_text("Build it.")
+    (tmp_path / "target" / ".git").mkdir(parents=True)
+    rd = tmp_path / "run"
+    rd.mkdir()
+    (rd / "state.json").write_text(json.dumps({"phase": "done", "restarts": 3, "tasks": [
+        {"id": "T02", "status": "blocked", "attempts": 3, "notes": ["route 404"]},
+        {"id": "T04", "status": "blocked", "attempts": 3},
+        {"id": "T05", "status": "passed"}]}))
+    asked = []
+    srv.control.run_cmd = lambda fresh: asked.append(fresh) or ["/bin/sleep", "30"]
+    try:
+        assert _post(base, "/api/retry", {"task": "T05"})[0] == 409, "a passed task is not retried"
+        assert _post(base, "/api/retry", {"task": "T99"})[0] == 404
+        assert _post(base, "/api/retry", {"task": ["T02"]})[0] == 400
+        code, res = _post(base, "/api/retry", {"task": "T02"})
+        assert code == 200 and res["tasks"] == ["T02"], res
+        for _ in range(30):
+            if asked:
+                break
+            time.sleep(0.2)
+        st = json.loads((rd / "state.json").read_text())
+        s = {t["id"]: t for t in st["tasks"]}
+        assert s["T02"]["status"] == "pending" and s["T02"]["attempts"] == 0 and "route 404" in s["T02"]["retry_context"]
+        assert s["T04"]["status"] == "blocked" and st["phase"] == "tasks" and asked == [False]
+        ev = [json.loads(x) for x in (rd / "events.jsonl").read_text().splitlines()]
+        assert any(e["kind"] == "human.intervention" and e["data"]["what"].startswith("a human asked to retry T02") for e in ev)
+    finally:
+        srv.control.stop_for_tests()
+        srv.shutdown()

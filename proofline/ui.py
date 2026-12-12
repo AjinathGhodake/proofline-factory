@@ -847,7 +847,18 @@ class Control:
         from .config import hard_stop_ts
         st_path = Path(self.cfg["run"]["run_dir"]) / "state.json"
         st = read_json(st_path, {}) or {}
-        ids = [t.get("id") for t in st.get("tasks", []) if t.get("status") in self.FAILED]
+        one = (b or {}).get("task")
+        if one is not None:  # a single task: its id must be one of the run's own tasks, and it must have failed
+            if not isinstance(one, str):
+                return 400, {"error": "task must be a task id"}
+            t = next((x for x in st.get("tasks", []) if x.get("id") == one), None)
+            if t is None:
+                return 404, {"error": "no such task"}
+            if t.get("status") not in self.FAILED:
+                return 409, {"error": f"{one} has not failed (it is {t.get('status')})"}
+            ids = [one]
+        else:
+            ids = [t.get("id") for t in st.get("tasks", []) if t.get("status") in self.FAILED]
         if not ids:
             return 409, {"error": "no failed tasks to retry"}
         done_at = self.reported_done_at()
@@ -865,7 +876,7 @@ class Control:
             st = read_json(st_path, {}) or {}  # read again: the stopped run saved its last state on the way out
             done = []
             for t in st.get("tasks", []):
-                if t.get("status") in self.FAILED:
+                if t.get("status") in self.FAILED and t.get("id") in ids:
                     why = " | ".join(str(n) for n in (t.get("notes") or [])[-2:])[:900]
                     t.update(status="pending", attempts=0, not_before=0, retries=t.get("retries", 0),
                              retry_context=f"This task was tried before and did not pass. What went wrong last time: "
@@ -884,7 +895,10 @@ class Control:
                 pass
             from .evidence import Evidence
             Evidence(self.cfg["run"]["run_dir"], quiet=True).emit(
-                "human.intervention", what=f"a human asked to retry failed tasks: {', '.join(map(str, done))}",
+                "human.intervention", what=(f"a human asked to retry {done[0]}: " + " | ".join(
+                    str(n) for n in (next((x for x in st.get("tasks", []) if x.get("id") == done[0]), {}).get("notes")
+                                     or [])[-1:])[:200] if one is not None and done
+                    else f"a human asked to retry failed tasks: {', '.join(map(str, done))}"),
                 via="ui")
             return self.start({"fresh": False})
         code, res = self.stop(then=requeue_and_resume)

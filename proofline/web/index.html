@@ -197,7 +197,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 </details>
 
 <dialog id="tdlg" aria-labelledby="td-title">
-  <div class="hd"><h3 id="td-title"></h3><span id="td-status"></span><button type="button" id="td-close" aria-label="Close">✕</button></div>
+  <div class="hd"><h3 id="td-title"></h3><span id="td-status"></span><button type="button" id="td-retry" hidden>⟲ Retry this task</button><button type="button" id="td-close" aria-label="Close">✕</button></div>
+  <div id="td-msg" class="msg" style="padding:0 16px"></div>
   <div class="bd"><div id="td-body"></div><div id="td-more"></div></div>
 </dialog>
 
@@ -407,7 +408,20 @@ function render(s) {
 }
 
 // ---------- task pop-up: everything the factory knows about one work order ----------
-let lastTasks = [], openId = null;
+let lastTasks = [], openId = null, ctlStopping = false;
+(() => {  // retry one task: two clicks; two more if the run already reported done to the scoreboard
+  const btn = $('td-retry'); let step = 0, timer = null, forId = null;
+  const reset = () => { step = 0; clearTimeout(timer); timer = null; btn.classList.remove('danger'); btn.textContent = '⟲ Retry this task'; };
+  const arm = label => { btn.textContent = label; btn.classList.add('danger'); clearTimeout(timer); timer = setTimeout(reset, 6000); };
+  btn.onclick = async () => {
+    if (step === 0 || forId !== openId) { reset(); forId = openId; step = 1; arm(`Retry ${openId} and carry on? Click again`); return; }
+    if (step === 1 && doneAt) { step = 2; arm('Yes, clear our finish time and retry'); $('td-msg').className = 'msg err';
+      $('td-msg').textContent = `This run already reported done at ${clock(doneAt)}; retrying clears that finish time on the scoreboard.`; return; }
+    const clear = step === 2; reset();
+    act('/api/retry', clear ? {task: forId, clear_finish: true} : {task: forId}, 'td-msg', btn);
+  };
+  $('tdlg').addEventListener('close', () => { reset(); $('td-msg').textContent = ''; });
+})();
 function openTask(id) { openId = id; moreKey = ''; $('td-more').textContent = 'loading code and tests…'; fillTask(); loadMore(); if (!$('tdlg').open) $('tdlg').showModal(); }
 let moreKey = '';
 async function loadMore() {
@@ -468,6 +482,9 @@ function fillTask() {
   const t = lastTasks.find(x => x.id === openId); if (!t) return;
   $('td-title').textContent = `${t.id} · ${t.title}`;
   $('td-status').replaceChildren(el('span', {class: 'tag ' + t.status}, t.status));
+  const canRetry = ['blocked', 'failed', 'reverted'].includes(t.status);
+  $('td-retry').hidden = !canRetry;
+  if (!$('td-retry').classList.contains('danger')) $('td-retry').disabled = ctlStopping;
   const list = a => { if (!a || !a.length) return document.createTextNode('-'); const u = el('ul'); a.forEach(x => u.append(el('li', {}, x))); return u; };
   const took = t.started_at && t.finished_at ? ` (${Math.round((t.finished_at - t.started_at) / 60 * 10) / 10} min)` : '';
   const rows = [
@@ -653,7 +670,7 @@ function renderControl(c, human) {
   $('b-start').disabled = c.running || c.stopping;
   if (!$('b-stop').classList.contains('danger')) $('b-stop').disabled = !c.running || c.stopping;
   $('b-restart').disabled = !!c.stopping;
-  doneAt = c.reported_done_at || null;
+  doneAt = c.reported_done_at || null; ctlStopping = !!c.stopping;
   const failed = lastTasks.filter(t => ['blocked', 'failed', 'reverted'].includes(t.status)).map(t => t.id);
   if (!$('b-retry').classList.contains('danger')) {
     $('b-retry').disabled = !!c.stopping || !failed.length;
