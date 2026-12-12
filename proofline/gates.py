@@ -39,6 +39,13 @@ def run_tests(ctx, files: list[str] | None = None, timeout: float | None = None)
                 "skipped_run": True, "output": "(no test command)", "duration": 0.0, "cmd": ""}
     cmd = test_one_cmd(tc, files) if files else tc["test"]
     res = ctx.sh(cmd, timeout or ctx.cfg["exec"]["test_timeout_s"])
+    if res.code != 0 and not res.timed_out and hasattr(ctx, "state"):
+        from .deps import fix_missing
+        try:
+            if fix_missing(ctx, res.out, files):  # a test helper was missing: installed it, run again once
+                res = ctx.sh(cmd, timeout or ctx.cfg["exec"]["test_timeout_s"])
+        except Exception as e:  # never let the helper break a test run
+            ctx.ev.emit("deps.error", error=str(e)[:200])
     r = parse_results(res.out, res.code)
     r.update(output=res.out, duration=round(res.duration, 1), cmd=cmd, timed_out=res.timed_out)
     return r

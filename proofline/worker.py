@@ -212,6 +212,23 @@ def _check_time(deadline: float):
         raise TaskTimeout()
 
 
+_ENV_SIGNS = re.compile(
+    r"(Dialect needs to be explicitly supplied|ECONNREFUSED|role \S+ does not exist|database \S+ does not exist|"
+    r"password authentication failed|connect ECONNRESET|getaddrinfo ENOTFOUND|(?:DATABASE_URL|JWT_SECRET|SECRET)\S* "
+    r"(?:is )?(?:not set|undefined|missing|required)|Missing required env|environment variable)", re.I)
+
+
+def env_hint(output: str) -> str:
+    """The failure is about configuration or a service, not the logic: say so, so the model fixes the setup
+    (load the env file in the test setup, use the test database, start nothing new) instead of rewriting code."""
+    m = _ENV_SIGNS.search(output or "")
+    if not m:
+        return ""
+    return ("\nNOTE: this failure looks like an ENVIRONMENT/CONFIG problem, not a logic error (" + m.group(0)[:80] +
+            "). Look at how the EXISTING tests get their configuration (env file, setup file, test database, "
+            "mocks) and do the same in the new test or its setup; do not change application logic to work around it.\n")
+
+
 def write_test(ctx, t: dict, sel: list[str], kws, deadline: float, base: str):
     """Returns (test_files, snapshot, result, verdict) or None. verdict: 'red' | 'already'."""
     if not ctx.tc.get("test"):
@@ -491,7 +508,8 @@ def _run(ctx, t, base, kws, deadline) -> str:
             r = gates.run_tests(ctx, test_files)
             test_res = r
             if not _green(r, ctx.state["baseline"].get("failing", [])):
-                feedback = "\nPREVIOUS ATTEMPT FAILED: the test still fails:\n" + trim_output(r["output"], 3000) + "\n"
+                feedback = "\nPREVIOUS ATTEMPT FAILED: the test still fails:\n" + trim_output(r["output"], 3000) + "\n" \
+                    + env_hint(r.get("output", ""))
                 ctx.ev.emit("task.attempt_failed", task=t["id"], attempt=attempt, reason="acceptance test red",
                             result=gates.summarize(r))
                 failing_now = sorted(r.get("failing") or [])

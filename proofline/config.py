@@ -72,6 +72,11 @@ DEFAULTS = {
         "diff_cap_lines": 800,
         "whole_file_max_lines": 150,
     },
+    "deps": {                       # a test that fails only because a package is missing: add it as a dev dependency
+        "auto_install": True,
+        "max_per_run": 3,
+        "allow": [],                # extra names on top of the built-in test-helper allowlist ("@scope/*" works)
+    },
     "report": {
         "title": "Proofline run report", "team": "",
         "floor": {                  # live scoreboard: POST {type: pipeline|heartbeat|stage_change|done} JSON events
