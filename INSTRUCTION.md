@@ -25,8 +25,8 @@ Edit `factory.yaml`:
 | `run.repo` | Path to the cloned target repository (`gh repo clone owner/repo ../target`) |
 | `run.brief` | A file with the problem statement, pasted verbatim |
 | `run.hard_stop` | Local time the code freezes, e.g. `"16:30"` |
-| `models.endpoints` | Any OpenAI-compatible URL; the key goes in the env var named by `api_key_env` |
-| `models.roles` | `endpoint/model` for `plan` and `edit` (first = preferred, then fallbacks) |
+| `models.endpoints` | Any OpenAI-compatible URL; the key comes from the env var `api_key_env` or the 0600 file `api_key_file` |
+| `models.roles` | `endpoint/model` for `plan` and `edit`: a fallback chain (first = preferred; on rate limits or errors it moves on; endpoints without a key are skipped) |
 | `exec.install` | `auto`, or the project's setup, e.g. `pnpm install && docker compose up -d && pnpm db:reset` |
 | `cr.gh_repo` | `owner/repo`: new GitHub issues opened during the run become new stories |
 | `report.floor.url` | The status board URL (`http://SERVER:8787/v1/events`); the token goes in `FACTORY_TOKEN` |

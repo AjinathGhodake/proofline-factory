@@ -107,11 +107,17 @@ def cmd_doctor(a):
     for e in cfg["models"]["endpoints"]:
         url = e["base_url"].rstrip("/") + "/models"
         headers = dict(e.get("headers") or {})
-        key = os.environ.get(e["api_key_env"], "") if e.get("api_key_env") else e.get("api_key", "")
-        if e.get("api_key_env"):
-            _check(bool(key), f"env {e['api_key_env']} set for endpoint {e['name']}", critical=False)
+        from .llm import endpoint_key
+        key = endpoint_key(e)
+        if e.get("api_key_env") or e.get("api_key_file"):
+            src = " or ".join(x for x in (f"env {e.get('api_key_env')}" if e.get("api_key_env") else "",
+                                          e.get("api_key_file") or "") if x)
+            _check(bool(key), f"key for endpoint {e['name']} ({src})",
+                   "missing: this endpoint is skipped in the fallback chain" if not key else "", critical=False)
         if key:
             headers["Authorization"] = "Bearer " + key
+        elif e.get("api_key_env") or e.get("api_key_file"):
+            continue  # optional endpoint without a key: skipped, not a failure
         try:
             req = urllib.request.Request(url, headers=headers)
             kw = {"context": _ssl_ctx()} if url.startswith("https") else {}

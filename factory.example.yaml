@@ -9,10 +9,12 @@ run:
 
 models:
   # Any OpenAI-compatible endpoint works (vLLM, Ollama, OpenRouter, Groq, NIM, ...). Switching is one line.
+  # Each role is a fallback chain; an endpoint whose key is missing is skipped.
   endpoints:
     - name: shared
       base_url: http://REPLACE-ME:8000/v1
       api_key_env: SHARED_API_KEY
+      api_key_file: ~/.proofline-shared-key   # alternative to the env var: a 0600 file holding only the key
       # extra_body: {chat_template_kwargs: {enable_thinking: false}}   # Qwen3 on vLLM: switch thinking off
   roles:
     plan: [shared/REPLACE-MODEL]  # first = preferred; the rest is the fallback chain

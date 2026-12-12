@@ -295,3 +295,31 @@ def test_pnpm_workspace_detection_and_parsing(tmp_path):
     r = parse_results(out, 1)
     assert r["parsed"] and r["passed"] == 7 and r["failed"] == 1
     assert r["failing"] == ["src/List.test.tsx > shows rows"]
+
+
+def test_models_without_key_are_skipped(tmp_path, monkeypatch):
+    from proofline.llm import LLM
+    cfg = {"models": {"endpoints": [{"name": "fast", "base_url": "https://fast.example/v1", "api_key_env": "PL_FAST_KEY"},
+                                    {"name": "event", "base_url": "https://event.example/v1", "api_key_env": "PL_EVENT_KEY"}],
+                      "roles": {"plan": ["fast/a", "event/b"], "edit": ["fast/a", "event/b"]},
+                      "max_concurrency": 1, "retries": 1}}
+    monkeypatch.setenv("PL_EVENT_KEY", "x")
+    monkeypatch.delenv("PL_FAST_KEY", raising=False)
+    assert LLM(cfg, tmp_path).models_for("edit") == ["event/b"]
+    monkeypatch.setenv("PL_FAST_KEY", "y")
+    assert LLM(cfg, tmp_path).models_for("edit") == ["fast/a", "event/b"]
+    monkeypatch.delenv("PL_FAST_KEY")
+    monkeypatch.delenv("PL_EVENT_KEY")
+    assert LLM(cfg, tmp_path).models_for("edit") == ["fast/a", "event/b"]
+
+
+def test_api_key_file(tmp_path, monkeypatch):
+    from proofline.llm import LLM, endpoint_key
+    kf = tmp_path / "k"
+    kf.write_text("llm_abc\n")
+    monkeypatch.delenv("PL_NOPE", raising=False)
+    ep = {"name": "e", "base_url": "https://e.example/v1", "api_key_env": "PL_NOPE", "api_key_file": str(kf)}
+    assert endpoint_key(ep) == "llm_abc"
+    cfg = {"models": {"endpoints": [ep, {"name": "f", "base_url": "https://f.example/v1", "api_key_file": str(tmp_path / "missing")}],
+                      "roles": {"edit": ["f/x", "e/y"]}, "max_concurrency": 1, "retries": 1}}
+    assert LLM(cfg, tmp_path).models_for("edit") == ["e/y"]

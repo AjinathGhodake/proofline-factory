@@ -27,7 +27,7 @@ DEFAULTS = {
         "no_verify": True,          # skip repo git hooks (they can hang a hands-off run)
     },
     "models": {
-        "endpoints": [],            # [{name, base_url, api_key_env|api_key, headers, extra_body, path}]
+        "endpoints": [],            # [{name, base_url, api_key_env|api_key_file|api_key, headers, extra_body, path}]
         "roles": {},                # {plan: ["endpoint/model", ...], edit: [...], review: [...]}
         "max_concurrency": 2,
         "timeout_s": 180,

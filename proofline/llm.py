@@ -84,6 +84,18 @@ class Reply:
     cached: bool = False
 
 
+def endpoint_key(ep: dict) -> str:
+    """The key from api_key_env, else api_key_file (a 0600 file holding only the key), else api_key."""
+    if ep.get("api_key_env") and os.environ.get(ep["api_key_env"]):
+        return os.environ[ep["api_key_env"]].strip()
+    if ep.get("api_key_file"):
+        try:
+            return Path(os.path.expanduser(ep["api_key_file"])).read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ep.get("api_key", "") or ""
+
+
 def fit(messages: list[dict], budget_tokens: int) -> list[dict]:
     """Trim the longest messages in the middle until the estimate (chars/4) fits."""
     msgs = [dict(m) for m in messages]
@@ -126,13 +138,22 @@ class LLM:
         self.beat = None  # set by the orchestrator: heartbeat callback during long calls
 
     # -- routing
+    def has_key(self, ref: str) -> bool:
+        """An endpoint that names a key variable which is not set is skipped, so optional fast tiers can sit in
+        the chain and only take part when their key is present."""
+        ep = self.endpoints.get(ref.split("/", 1)[0]) or {}
+        if not ep.get("api_key_env") and not ep.get("api_key_file"):
+            return True
+        return bool(endpoint_key(ep))
+
     def models_for(self, role: str) -> list[str]:
         refs = list(self.roles.get(role) or self.roles.get("edit") or [])
         for r in self.roles.values():
             for x in r:
                 if x not in refs:
                     refs.append(x)
-        return refs
+        usable = [r for r in refs if self.has_key(r)]
+        return usable or refs  # none has a key: keep them all, so the error says which key is missing
 
     def degraded(self) -> bool:
         cutoff = time.time() - 300
@@ -281,7 +302,7 @@ class LLM:
             return Reply(cached["text"], ref, 0.0, cached=True)
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json",
                    **(ep.get("headers") or {})}
-        api_key = os.environ.get(ep["api_key_env"], "") if ep.get("api_key_env") else ep.get("api_key", "")
+        api_key = endpoint_key(ep)
         if api_key:
             headers["Authorization"] = "Bearer " + api_key
         data_bytes = json.dumps(body).encode()
