@@ -293,6 +293,33 @@ class LLM:
         parts, usage, last_beat = [], {}, time.time()
         cap = float(self.m.get("max_call_s") or 900)
         size, next_check = 0, 800
+        try:
+            return self._stream(resp, t_start, parts, usage, last_beat, cap, size, next_check)
+        finally:
+            self._live_clear()
+
+    def _live_write(self, chars: int, started: float):
+        """Progress of the reply in flight, for `proofline ui`: tag, model and size only, never keys or headers."""
+        try:
+            now = time.time()
+            if now - getattr(self, "_live_last", 0.0) < 1.0:
+                return
+            self._live_last = now
+            tag, model = getattr(self, "_live_ctx", ("", ""))
+            atomic_write(self.run_dir / "live.json", json.dumps(
+                {"tag": tag, "model": model, "started": round(started, 3), "chars": chars,
+                 "est_tokens": chars // 4, "ts": round(now, 3)}))
+        except Exception:
+            pass
+
+    def _live_clear(self):
+        try:
+            self._live_last = 0.0
+            (self.run_dir / "live.json").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _stream(self, resp, t_start, parts, usage, last_beat, cap, size, next_check):
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -313,6 +340,7 @@ class LLM:
             if delta.get("content"):
                 parts.append(delta["content"])
                 size += len(delta["content"])
+                self._live_write(size, t_start)
                 if size >= next_check:  # stop a degenerate repetition loop instead of paying for it
                     next_check = size + 400
                     text = "".join(parts)
@@ -334,6 +362,7 @@ class LLM:
 
     def _call(self, ref, messages, max_tokens, temperature, tag, has_fallback: bool = False) -> Reply:
         ep_name, model = ref.split("/", 1)
+        self._live_ctx = (tag, ref)
         ep = self.endpoints[ep_name]
         url = ep["base_url"].rstrip("/") + ep.get("path", "/chat/completions")
         host = urlparse(url).hostname

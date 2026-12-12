@@ -323,3 +323,29 @@ def test_api_key_file(tmp_path, monkeypatch):
     cfg = {"models": {"endpoints": [ep, {"name": "f", "base_url": "https://f.example/v1", "api_key_file": str(tmp_path / "missing")}],
                       "roles": {"edit": ["f/x", "e/y"]}, "max_concurrency": 1, "retries": 1}}
     assert LLM(cfg, tmp_path).models_for("edit") == ["e/y"]
+
+
+def test_component_docs_follow_the_task_and_the_code(tmp_path):
+    from types import SimpleNamespace
+    from proofline import config as config_mod, worker
+    kit = tmp_path / "apps" / "web" / "node_modules" / "@acme" / "ui-kit" / "agents"
+    (kit / "components").mkdir(parents=True)
+    (kit / "llms.txt").write_text("Never pass className.\n")
+    for name, body in {"table": "Table guide", "data-table": "DataTable guide", "dialog": "Dialog guide",
+                       "button": "Button guide", "index": "all"}.items():
+        (kit / "components" / f"{name}.md").write_text(f"---\nname: {name}\n---\n# {body}\n")
+    page = tmp_path / "apps" / "web" / "src" / "Orders.tsx"
+    page.parent.mkdir(parents=True)
+    page.write_text("export const Orders = () => <Button>Add</Button>\n")
+    events = []
+    ctx = SimpleNamespace(root=tmp_path, cfg={"context": config_mod.DEFAULTS["context"]},
+                          ev=SimpleNamespace(emit=lambda k, **d: events.append((k, d))))
+    worker._RULES_CACHE.clear()
+    worker._DOCS_CACHE.clear()
+    txt = worker.agent_rules(ctx, ["apps/web/src/Orders.tsx"], "Show orders in a data table; confirm delete in a dialog")
+    assert "Never pass className" in txt
+    assert "DataTable guide" in txt and "Dialog guide" in txt and "Button guide" in txt
+    assert "name: table" not in txt and "# all" not in txt  # frontmatter stripped, index skipped
+    picked = [d for k, d in events if k == "context.component_docs"][0]["components"]
+    assert picked[0] == "button" or "data-table" in picked
+    assert worker.agent_rules(ctx, ["apps/api/src/orders.ts"], "data table") == ""

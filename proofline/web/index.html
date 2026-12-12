@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proofline factory floor</title>
+<style>
+:root{color-scheme:dark;--bg:#14161a;--floor:#1d2026;--steel:#2a2e36;--steel2:#353a44;--line:#3d434e;--ink:#e9eaec;--dim:#8b919c;
+--yellow:#ffc21a;--green:#3ddc84;--amber:#ffab2e;--red:#ff4d4d;--blue:#5aa9ff;--skin:#e8b98f}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+.num{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.band{padding:14px max(3vw,16px)}
+header{background:linear-gradient(#1b1e23,#15171b);border-bottom:6px solid transparent;border-image:repeating-linear-gradient(-45deg,var(--yellow) 0 14px,#111 14px 28px) 6}
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px}
+h1{margin:0;font-size:26px;line-height:1.05;letter-spacing:-.01em}
+h1 b{color:var(--yellow)}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border-radius:999px;background:var(--steel);font-weight:600;font-size:14px}
+.lamp{width:11px;height:11px;border-radius:50%;background:var(--dim);box-shadow:0 0 0 2px #0006}
+.lamp.ok{background:var(--green);box-shadow:0 0 10px var(--green)}.lamp.warn{background:var(--amber);box-shadow:0 0 10px var(--amber)}.lamp.bad{background:var(--red);box-shadow:0 0 10px var(--red)}
+.gauges{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin-top:12px}
+.g{background:var(--steel);border-radius:10px;padding:8px 12px;border-top:3px solid var(--line)}
+.g .v{font-size:24px;font-weight:700;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.g .l{color:var(--dim);font-size:13px}
+.g.big{grid-column:span 2;border-top-color:var(--yellow)}.g.big .v{font-size:34px;color:var(--yellow)}
+.g .s{font-size:13px;color:var(--dim)}
+#floorwrap{background:var(--floor);border-bottom:1px solid var(--line);padding:10px max(2vw,8px)}
+#floor{display:block;width:100%;height:auto;max-height:62vh}
+main{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr)}.g.big{grid-column:span 1}}
+h2{font-size:15px;margin:0 0 8px;color:var(--yellow);font-weight:700}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.card{background:var(--steel);border-radius:10px;padding:10px 12px;border-left:5px solid var(--line)}
+.card.working{border-left-color:var(--green)}.card.waiting{border-left-color:var(--amber)}.card.blocked{border-left-color:var(--red)}
+.card .n{display:flex;align-items:center;gap:8px;font-weight:700}
+.card .st{color:var(--dim);font-size:13px}
+.card .d{min-height:2.9em;font-size:14px;margin:4px 0;overflow-wrap:anywhere}
+.card .m{font-size:13px;color:var(--dim)}
+.panel{background:var(--steel);border-radius:10px;padding:10px 12px;margin-bottom:16px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{color:var(--dim);font-weight:600;text-align:left;padding:4px 6px;border-bottom:1px solid var(--line)}
+td{padding:5px 6px;border-bottom:1px solid #ffffff10;vertical-align:top;overflow-wrap:anywhere}
+.scroll{overflow-x:auto}
+.tag{display:inline-block;padding:1px 8px;border-radius:6px;font-size:12px;font-weight:700;background:var(--steel2)}
+.tag.ok,.tag.passed,.tag.streaming,.tag.green,.tag.already-satisfied{background:#1f5f3a;color:#c8ffe0}
+.tag.running,.tag.applying{background:#1d4a7a;color:#d6ebff}
+.tag.rate_limited,.tag.waiting,.tag.pending{background:#6b4a10;color:#ffe3b0}
+.tag.breaker,.tag.key_rejected,.tag.failed,.tag.reverted,.tag.blocked,.tag.stale{background:#6e1f1f;color:#ffd6d6}
+#models td:nth-child(4),#models td:nth-child(5){white-space:nowrap}
+#feed{list-style:none;margin:0;padding:0;max-height:440px;overflow:auto}
+#feed li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;padding:6px 0;border-bottom:1px solid #ffffff10;font-size:14px}
+#feed .t{color:var(--dim)}
+#feed li.bad{color:#ffb3b3}#feed li.good{color:#b8f5d0}
+.foot{color:var(--dim);font-size:13px}
+@keyframes type{0%,100%{transform:translateY(0)}50%{transform:translateY(3px)}}
+@keyframes belt{to{stroke-dashoffset:-40}}
+@keyframes blink{50%{opacity:.35}}
+.arm{transform-box:fill-box;transform-origin:top}
+.working .arm{animation:type .35s infinite}.working .arm2{animation-delay:.17s}
+.belt-on{animation:belt 1s linear infinite}
+.lampsvg.waiting{animation:blink 1.2s infinite}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header class="band">
+  <div class="top">
+    <h1><b>Proofline</b> factory floor</h1>
+    <span class="pill"><span id="conn" class="lamp"></span><span id="phase">connecting</span></span>
+    <span class="pill num" id="clock"></span>
+  </div>
+  <div class="gauges">
+    <div class="g big"><div class="l">Tokens, all workers</div><div class="v num" id="g-tokens">0</div><div class="s num" id="g-tokens-s">in 0 · out 0</div></div>
+    <div class="g big"><div class="l">Time to code freeze</div><div class="v num" id="g-left">--:--</div><div class="s" id="g-left-s">hard stop not set</div></div>
+    <div class="g"><div class="l">Model calls</div><div class="v num" id="g-calls">0</div><div class="s num" id="g-calls-s"></div></div>
+    <div class="g"><div class="l">Speed</div><div class="v num" id="g-speed">0</div><div class="s">tokens per second</div></div>
+    <div class="g"><div class="l">Tests</div><div class="v num" id="g-tests">-</div><div class="s" id="g-tests-s"></div></div>
+    <div class="g"><div class="l">Tasks shipped</div><div class="v num" id="g-tasks">0/0</div><div class="s" id="g-tasks-s"></div></div>
+    <div class="g"><div class="l">New stories</div><div class="v num" id="g-crs">0</div><div class="s" id="g-crs-s"></div></div>
+    <div class="g"><div class="l">Human touches</div><div class="v num" id="g-human">0</div><div class="s" id="g-human-s"></div></div>
+  </div>
+</header>
+
+<div id="floorwrap"><svg id="floor" viewBox="0 0 1200 500" role="img" aria-label="Factory floor with workers at their stations"></svg></div>
+
+<main class="band">
+  <section>
+    <h2>The crew</h2>
+    <div class="cards" id="cards"></div>
+    <h2 style="margin-top:16px">Work orders</h2>
+    <div class="panel scroll"><table><thead><tr><th>Task</th><th>What</th><th>Status</th><th>Tries</th><th>Req</th></tr></thead><tbody id="tasks"></tbody></table></div>
+  </section>
+  <section>
+    <h2>Power supply: models</h2>
+    <div class="panel scroll"><table><thead><tr><th>Model</th><th>State</th><th>Calls</th><th>Tokens</th><th>Speed</th></tr></thead><tbody id="models"></tbody></table></div>
+    <h2>Floor log</h2>
+    <div class="panel"><ul id="feed"></ul></div>
+    <p class="foot">Read-only view of the run directory, refreshed every second. Checkpoint: <span id="green" class="num">none yet</span> · restarts <span id="restarts" class="num">0</span> · heartbeat <span id="hb" class="num">-</span></p>
+  </section>
+</main>
+
+<script>
+{
+const NS = 'http://www.w3.org/2000/svg';
+const $ = id => document.getElementById(id);
+const fmt = n => Math.round(n).toLocaleString('en-US');
+const clock = ts => new Date(ts * 1000).toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit'});
+function el(tag, attrs, text, ns) {
+  const e = ns ? document.createElementNS(NS, tag) : document.createElement(tag);
+  for (const k in attrs || {}) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = String(text);
+  return e;
+}
+const svg = (tag, attrs, text) => el(tag, attrs, text, true);
+
+// ---------- the floor: drawn once, then only classes and boxes change ----------
+const STATIONS = {
+  spec: {x: 90, y: 150, machine: 'desk'}, planner: {x: 250, y: 150, machine: 'board'},
+  test_writer: {x: 430, y: 150, machine: 'desk'}, coder: {x: 610, y: 150, machine: 'desk'},
+  inspector: {x: 790, y: 150, machine: 'scanner'}, browser: {x: 970, y: 150, machine: 'screen'},
+  dispatcher: {x: 250, y: 400, machine: 'mail'}, supervisor: {x: 600, y: 400, machine: 'clock'},
+  reporter: {x: 950, y: 400, machine: 'press'}
+};
+const BELT_Y = 270, floor = $('floor'), boxLayer = svg('g'), workerEls = {};
+const C = {steel: '#2a2e36', steel2: '#353a44', line: '#4a515e', yellow: '#ffc21a', skin: '#e8b98f', ink: '#e9eaec', dim: '#8b919c'};
+function drawFloor() {
+  const defs = svg('defs');
+  const pat = svg('pattern', {id: 'hz', width: 20, height: 20, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)'});
+  pat.append(svg('rect', {width: 10, height: 20, fill: C.yellow}), svg('rect', {x: 10, width: 10, height: 20, fill: '#111'}));
+  const tile = svg('pattern', {id: 'tile', width: 60, height: 60, patternUnits: 'userSpaceOnUse'});
+  tile.append(svg('rect', {width: 60, height: 60, fill: '#1d2026'}), svg('path', {d: 'M60 0H0V60', fill: 'none', stroke: '#252930', 'stroke-width': 2}));
+  const metal = svg('linearGradient', {id: 'metal', x1: 0, y1: 0, x2: 0, y2: 1});
+  metal.append(svg('stop', {offset: 0, 'stop-color': '#4b525e'}), svg('stop', {offset: 1, 'stop-color': '#2b3038'}));
+  defs.append(pat, tile, metal);
+  floor.append(defs, svg('rect', {width: 1200, height: 500, fill: 'url(#tile)'}));
+  // walkway lines
+  floor.append(svg('rect', {x: 20, y: 345, width: 1160, height: 10, fill: 'url(#hz)', opacity: .55}));
+  // conveyor
+  floor.append(svg('rect', {x: 20, y: BELT_Y - 4, width: 1160, height: 40, rx: 8, fill: '#0e0f12'}));
+  floor.append(svg('rect', {x: 26, y: BELT_Y, width: 1148, height: 30, rx: 6, fill: 'url(#metal)'}));
+  const belt = svg('line', {x1: 30, y1: BELT_Y + 15, x2: 1170, y2: BELT_Y + 15, stroke: '#1a1d22', 'stroke-width': 22, 'stroke-dasharray': '6 14', id: 'belt'});
+  floor.append(belt);
+  for (let x = 40; x < 1180; x += 60) floor.append(svg('circle', {cx: x, cy: BELT_Y + 33, r: 5, fill: '#0b0c0e'}));
+  // in / out zones
+  floor.append(svg('text', {x: 30, y: BELT_Y + 62, fill: C.dim, 'font-size': 14}, 'IN: work orders'));
+  floor.append(svg('text', {x: 1170, y: BELT_Y + 62, fill: C.dim, 'font-size': 14, 'text-anchor': 'end'}, 'SHIPPED to main'));
+  for (const id in STATIONS) floor.append(drawWorker(id, STATIONS[id]));
+  floor.append(boxLayer);
+}
+function machine(kind, x, y) {
+  const g = svg('g');
+  const base = (w, h) => svg('rect', {x: x - w / 2, y, width: w, height: h, rx: 6, fill: 'url(#metal)', stroke: '#111', 'stroke-width': 2});
+  if (kind === 'desk') { g.append(base(110, 44), svg('rect', {x: x - 26, y: y - 34, width: 52, height: 32, rx: 3, fill: '#0f1a24', stroke: '#111', 'stroke-width': 2}), svg('rect', {class: 'scr', x: x - 22, y: y - 30, width: 44, height: 24, fill: '#163246'}), svg('rect', {x: x - 4, y: y - 2, width: 8, height: 4, fill: '#111'})); }
+  if (kind === 'board') { g.append(base(110, 44), svg('rect', {x: x - 46, y: y - 70, width: 92, height: 62, rx: 3, fill: '#d8dbe0', stroke: '#111', 'stroke-width': 3})); for (let i = 0; i < 3; i++) g.append(svg('rect', {x: x - 38 + i * 28, y: y - 62, width: 22, height: 14, fill: ['#ffc21a', '#5aa9ff', '#3ddc84'][i]})); }
+  if (kind === 'scanner') { g.append(base(120, 44), svg('path', {d: `M${x - 50} ${y} V${y - 62} H${x + 50} V${y}`, fill: 'none', stroke: '#4b525e', 'stroke-width': 10}), svg('rect', {class: 'beam', x: x - 44, y: y - 56, width: 88, height: 6, fill: '#ff4d4d', opacity: .0})); }
+  if (kind === 'screen') { g.append(base(110, 44), svg('rect', {x: x - 40, y: y - 56, width: 80, height: 52, rx: 4, fill: '#0f1a24', stroke: '#111', 'stroke-width': 3}), svg('rect', {class: 'scr', x: x - 34, y: y - 50, width: 68, height: 40, fill: '#163246'}), svg('circle', {cx: x - 10, cy: y - 30, r: 4, fill: '#ffc21a'})); }
+  if (kind === 'mail') { g.append(base(110, 36)); for (let i = 0; i < 3; i++) g.append(svg('rect', {x: x - 45 + i * 32, y: y - 30, width: 26, height: 26, rx: 2, fill: '#c79a5a', stroke: '#111', 'stroke-width': 2})); }
+  if (kind === 'clock') { g.append(base(100, 36), svg('circle', {cx: x, cy: y - 30, r: 26, fill: '#d8dbe0', stroke: '#111', 'stroke-width': 3}), svg('line', {class: 'hand', x1: x, y1: y - 30, x2: x, y2: y - 48, stroke: '#111', 'stroke-width': 3}), svg('line', {x1: x, y1: y - 30, x2: x + 12, y2: y - 30, stroke: '#ff4d4d', 'stroke-width': 3})); }
+  if (kind === 'press') { g.append(base(110, 36), svg('rect', {x: x - 34, y: y - 46, width: 68, height: 44, rx: 3, fill: '#3a404b', stroke: '#111', 'stroke-width': 2}), svg('rect', {x: x - 24, y: y - 40, width: 48, height: 8, fill: '#e9eaec'}), svg('rect', {x: x - 24, y: y - 28, width: 36, height: 6, fill: '#8b919c'})); }
+  return g;
+}
+function drawWorker(id, s) {
+  const g = svg('g', {class: 'worker idle'});
+  const x = s.x, y = s.y;
+  g.append(svg('ellipse', {cx: x, cy: y + 48, rx: 70, ry: 9, fill: '#0007'}));
+  g.append(machine(s.machine, x, y));
+  // the worker stands in front of the station, facing it
+  const p = svg('g', {transform: `translate(${x - 2},${y + 2})`});
+  p.append(svg('rect', {x: -16, y: 8, width: 32, height: 34, rx: 9, fill: '#2f6fb3', stroke: '#111', 'stroke-width': 2}));      // overalls
+  p.append(svg('rect', {x: -16, y: 8, width: 32, height: 9, fill: C.yellow, opacity: .9}));                                     // hi-vis stripe
+  p.append(svg('rect', {class: 'arm', x: -24, y: 10, width: 9, height: 22, rx: 4, fill: '#2f6fb3', stroke: '#111', 'stroke-width': 2}));
+  p.append(svg('rect', {class: 'arm arm2', x: 15, y: 10, width: 9, height: 22, rx: 4, fill: '#2f6fb3', stroke: '#111', 'stroke-width': 2}));
+  p.append(svg('circle', {cx: 0, cy: -2, r: 12, fill: C.skin, stroke: '#111', 'stroke-width': 2}));                              // head
+  p.append(svg('path', {d: 'M-14 -4 A14 13 0 0 1 14 -4 L16 -2 H-16 Z', fill: C.yellow, stroke: '#111', 'stroke-width': 2}));   // hard hat
+  g.append(p);
+  const lamp = svg('circle', {class: 'lampsvg', cx: x + 52, cy: y - 6, r: 8, fill: '#555', stroke: '#111', 'stroke-width': 2});
+  g.append(lamp);
+  const name = svg('text', {x, y: y + 66, fill: C.ink, 'font-size': 16, 'font-weight': 700, 'text-anchor': 'middle'}, '');
+  const say = svg('text', {x, y: y + 84, fill: C.dim, 'font-size': 13, 'text-anchor': 'middle'}, '');
+  g.append(name, say);
+  workerEls[id] = {g, lamp, name, say, scr: g.querySelector('.scr'), beam: g.querySelector('.beam')};
+  return g;
+}
+const LAMP = {working: '#3ddc84', waiting: '#ffab2e', blocked: '#ff4d4d', idle: '#555'};
+const REJECTED = ['blocked', 'stale', 'failed', 'reverted'];
+const clip = (s, n) => (s || '').length > n ? s.slice(0, n - 1) + '…' : (s || '');
+
+function boxX(t, i, n) {
+  if (t.status === 'passed' || t.status === 'already-satisfied') return 975 + (i % 6) * 33;
+  if (t.status === 'running') return STATIONS.coder.x - 30;
+  if (REJECTED.includes(t.status)) return STATIONS.inspector.x + 40 + (i % 5) * 34;
+  return 40 + (i % 8) * 34;
+}
+function drawBoxes(tasks) {
+  boxLayer.replaceChildren();
+  const done = tasks.filter(t => t.status === 'passed' || t.status === 'already-satisfied');
+  const waiting = tasks.filter(t => !['passed', 'already-satisfied', 'running', ...REJECTED].includes(t.status));
+  const rejected = tasks.filter(t => REJECTED.includes(t.status));
+  tasks.forEach(t => {
+    const grp = t.status === 'passed' || t.status === 'already-satisfied' ? done : t.status === 'running' ? [t] : REJECTED.includes(t.status) ? rejected : waiting;
+    const i = grp.indexOf(t);
+    let x = boxX(t, Math.max(0, i), grp.length), y = BELT_Y - 22 - (grp === done ? Math.floor(i / 6) * 26 : 0);
+    if (REJECTED.includes(t.status)) y = BELT_Y + 44;
+    const color = REJECTED.includes(t.status) ? '#8a4b4b' : {passed: '#c79a5a', 'already-satisfied': '#c79a5a', running: '#e0b070'}[t.status] || '#a98452';
+    const b = svg('g', {transform: `translate(${x},${y})`});
+    b.append(svg('rect', {width: 30, height: 24, rx: 3, fill: color, stroke: '#111', 'stroke-width': 2}), svg('line', {x1: 0, y1: 8, x2: 30, y2: 8, stroke: '#0005', 'stroke-width': 2}));
+    b.append(svg('text', {x: 15, y: 20, 'font-size': 10, 'text-anchor': 'middle', fill: '#111', 'font-weight': 700}, t.id));
+    if (t.status === 'passed' || t.status === 'already-satisfied') b.append(svg('text', {x: 22, y: 8, 'font-size': 14, fill: '#0a7a3a', 'font-weight': 900}, '✓'));
+    if (REJECTED.includes(t.status)) b.append(svg('text', {x: 22, y: 8, 'font-size': 14, fill: '#ff4d4d', 'font-weight': 900}, '✗'));
+    b.append(svg('title', {}, `${t.id}: ${t.title} (${t.status})`));
+    boxLayer.append(b);
+  });
+}
+
+// ---------- panels ----------
+function renderWorkers(ws) {
+  const cards = $('cards');
+  cards.replaceChildren(...ws.map(w => {
+    const c = el('div', {class: 'card ' + w.status});
+    const n = el('div', {class: 'n'});
+    n.append(el('span', {class: 'lamp ' + ({working: 'ok', waiting: 'warn', blocked: 'bad'}[w.status] || '')}), el('span', {}, w.name));
+    c.append(n, el('div', {class: 'st'}, `${w.status} · ${w.station}`), el('div', {class: 'd'}, w.doing || (w.status === 'idle' ? 'standing by' : '')),
+             el('div', {class: 'm num'}, `${fmt(w.tokens)} tokens · ${w.calls} calls`));
+    return c;
+  }));
+  ws.forEach(w => {
+    const e = workerEls[w.id]; if (!e) return;
+    e.g.setAttribute('class', 'worker ' + w.status);
+    e.g.setAttribute('opacity', w.status === 'idle' ? .55 : 1);
+    e.lamp.setAttribute('fill', LAMP[w.status] || '#555');
+    e.lamp.setAttribute('class', 'lampsvg ' + w.status);
+    e.name.textContent = w.name;
+    e.say.textContent = clip(w.doing, 30);
+    if (e.scr) e.scr.setAttribute('fill', w.status === 'working' ? '#2a7fbf' : '#163246');
+    if (e.beam) e.beam.setAttribute('opacity', w.status === 'working' ? .8 : 0);
+  });
+}
+function renderTable(id, rows) {
+  $(id).replaceChildren(...rows.map(cells => {
+    const tr = el('tr');
+    cells.forEach(c => { const td = el('td'); if (c && c.tag) td.append(el('span', {class: 'tag ' + c.tag}, c.text)); else td.textContent = c == null ? '' : String(c); tr.append(td); });
+    return tr;
+  }));
+}
+
+// ---------- the token counter eases toward the latest total every frame ----------
+let shown = 0, target = 0;
+function tick() { shown += (target - shown) * 0.12; if (Math.abs(target - shown) < 1) shown = target; $('g-tokens').textContent = fmt(shown); requestAnimationFrame(tick); }
+
+function render(s) {
+  const t = s.totals;
+  target = t.in_tokens + t.out_tokens + t.live_tokens;
+  $('g-tokens-s').textContent = `in ${fmt(t.in_tokens)} · out ${fmt(t.out_tokens)}` + (t.live_tokens ? ` · +${fmt(t.live_tokens)} streaming` : '');
+  $('phase').textContent = s.phase === 'idle' ? 'no run yet' : 'phase: ' + s.phase;
+  if (s.seconds_left != null) {
+    const left = Math.max(0, s.seconds_left), h = Math.floor(left / 3600), m = Math.floor(left % 3600 / 60), sec = left % 60;
+    $('g-left').textContent = (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0');
+    $('g-left-s').textContent = 'freeze at ' + clock(s.hard_stop);
+  }
+  $('g-calls').textContent = fmt(t.calls);
+  $('g-calls-s').textContent = `${t.ok} ok · ${t.failed} failed · ${t.cached} cached`;
+  $('g-speed').textContent = t.tok_per_s;
+  $('g-tests').textContent = s.tests ? `${s.tests.passed} / ${s.tests.failed}` : '-';
+  $('g-tests-s').textContent = s.tests ? 'passing / failing' : 'no test run yet';
+  const done = s.tasks.filter(x => x.status === 'passed' || x.status === 'already-satisfied').length;
+  $('g-tasks').textContent = `${done}/${s.tasks.length}`;
+  $('g-tasks-s').textContent = s.tasks.some(x => x.status === 'running') ? 'one on the line now' : '';
+  $('g-crs').textContent = s.crs.length;
+  $('g-crs-s').textContent = s.crs.filter(c => c.green).length + ' shipped';
+  $('g-human').textContent = s.human.interventions;
+  $('g-human-s').textContent = s.human.pending ? 'question waiting for you' : `${s.human.questions} questions asked`;
+  $('green').textContent = s.last_green || 'none yet';
+  $('restarts').textContent = s.restarts;
+  $('hb').textContent = s.heartbeat_age == null ? '-' : Math.round(s.heartbeat_age) + ' s ago';
+  const belt = $('belt'); belt.setAttribute('class', s.workers.some(w => w.status === 'working') ? 'belt-on' : '');
+  renderWorkers(s.workers);
+  drawBoxes(s.tasks);
+  renderTable('tasks', s.tasks.map(x => [x.id, x.title, {tag: x.status, text: x.status}, x.attempts, (x.req_ids || []).join(', ')]));
+  renderTable('models', s.models.map(m => [m.model.split('/').slice(-1)[0], {tag: m.state, text: m.state.replace('_', ' ') + (m.until ? ' till ' + clock(m.until) : '')},
+    `${m.calls} (${m.failed} failed)`, fmt(m.in_tokens + m.out_tokens), m.tok_per_s ? m.tok_per_s + ' tok/s' : '-']));
+  $('feed').replaceChildren(...s.feed.slice(0, 80).map(f => {
+    const li = el('li', {class: /failed|rejected|reverted|breaker|error|rate_limited/.test(f.kind) ? 'bad' : /green|passed|push/.test(f.kind) ? 'good' : ''});
+    li.append(el('span', {class: 't num'}, f.ts ? clock(f.ts) : ''), el('span', {}, f.text));
+    return li;
+  }));
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/snapshot', {cache: 'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+    $('conn').className = 'lamp ok';
+  } catch (e) {
+    $('conn').className = 'lamp bad';
+    $('phase').textContent = 'UI server not reachable';
+  }
+  $('clock').textContent = new Date().toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit', second: '2-digit'});
+  setTimeout(poll, 1000);
+}
+drawFloor();
+requestAnimationFrame(tick);
+poll();
+}
+</script>
+</body>
+</html>

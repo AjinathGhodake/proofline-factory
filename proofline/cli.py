@@ -271,6 +271,12 @@ def cmd_browse(a):
     return 0 if r["ok"] else 1
 
 
+def cmd_ui(a):
+    from . import ui
+    ui.serve(_cfg(a.config), host=a.host, port=a.port)
+    return 0
+
+
 def cmd_is_done(a):
     cfg = _cfg(a.config)
     from .orchestrator import finalizing_flag
@@ -293,6 +299,10 @@ def main(argv=None):
     p.add_argument("text", nargs="+")
     p = sub.add_parser("browse")
     p.add_argument("config", nargs="?", default="factory.yaml")
+    p = sub.add_parser("ui", help="live factory floor in the browser (read-only)")
+    p.add_argument("config", nargs="?", default="factory.yaml")
+    p.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1; only change it on purpose")
+    p.add_argument("--port", type=int, default=8790)
     p = sub.add_parser("note")
     p.add_argument("config")
     p.add_argument("kind")
@@ -300,7 +310,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     fn = {"init": cmd_init, "doctor": cmd_doctor, "probe": cmd_probe, "run": cmd_run, "watchdog": cmd_watchdog,
           "finalize": cmd_finalize, "report": cmd_report, "verify": cmd_verify, "status": cmd_status,
-          "note": cmd_note, "is-done": cmd_is_done, "answer": cmd_answer, "browse": cmd_browse}[a.cmd]
+          "note": cmd_note, "is-done": cmd_is_done, "answer": cmd_answer, "browse": cmd_browse, "ui": cmd_ui}[a.cmd]
     sys.exit(fn(a) or 0)
 
 

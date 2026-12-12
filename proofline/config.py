@@ -96,7 +96,12 @@ DEFAULTS = {
         "rules_globs": ["node_modules/@*/*/agents/llms.txt", "node_modules/*/agents/llms.txt",
                         "*/*/node_modules/@*/*/agents/llms.txt", "*/*/node_modules/*/agents/llms.txt",
                         "*/node_modules/@*/*/agents/llms.txt"],
-        "rules_max_chars": 9000,
+        "rules_max_chars": 14000,
+        # per-component guides (agents/components/<name>.md); the ones the task names or the files use are added
+        "component_docs_globs": ["node_modules/@*/*/agents/components", "*/node_modules/@*/*/agents/components",
+                                 "*/*/node_modules/@*/*/agents/components"],
+        "component_docs_max": 4,
+        "component_doc_max_chars": 4000,
         "ui_exts": [".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss"],
     },
 }

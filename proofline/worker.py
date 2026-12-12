@@ -117,7 +117,7 @@ class TaskTimeout(Exception):
 _RULES_CACHE: dict = {}
 
 
-def agent_rules(ctx, paths) -> str:
+def agent_rules(ctx, paths, task_text: str = "") -> str:
     """Rules for agents that ship inside a dependency (e.g. a UI kit's agents/llms.txt), for tasks that touch UI files."""
     c = ctx.cfg.get("context") or {}
     exts = tuple(c.get("ui_exts") or ())
@@ -145,8 +145,66 @@ def agent_rules(ctx, paths) -> str:
         if text:
             ctx.ev.emit("context.agent_rules", files=[str(f.relative_to(ctx.root)) for f in found[:2]], chars=len(text[:cap]))
     rules = _RULES_CACHE[key]
+    docs = component_docs(ctx, paths, task_text)
     return ("\nPROJECT UI RULES (shipped by the UI library for agents; follow them exactly: use its components, "
-            "do not restyle them, do not invent props):" + rules + "\n") if rules else ""
+            "do not restyle them, do not invent props):" + rules + docs + "\n") if (rules or docs) else ""
+
+
+_DOCS_CACHE: dict = {}
+
+
+def component_docs(ctx, paths, task_text: str = "") -> str:
+    """Per-component guides a UI library ships (agents/components/<name>.md), for the components this task names
+    or the files it edits already use: e.g. 'data-table.md' when the task says 'data table' or a file has <DataTable."""
+    c = ctx.cfg.get("context") or {}
+    key = str(ctx.root)
+    if key not in _DOCS_CACHE:
+        docs, seen = {}, set()
+        for g in c.get("component_docs_globs") or []:
+            for d in sorted(ctx.root.glob(g)):
+                if ".pnpm" in d.parts or not d.is_dir():
+                    continue
+                try:
+                    real = d.resolve()
+                except OSError:
+                    continue
+                if real in seen:
+                    continue
+                seen.add(real)
+                for f in sorted(d.glob("*.md")):
+                    if f.stem != "index":
+                        docs.setdefault(f.stem, f)
+        _DOCS_CACHE[key] = docs
+    docs = _DOCS_CACHE[key]
+    if not docs:
+        return ""
+    code = ""
+    for p in paths:
+        try:
+            code += (ctx.root / p).read_text(encoding="utf-8", errors="replace")[:20000]
+        except OSError:
+            pass
+    text = task_text.lower()
+    scores = {}
+    for stem in docs:
+        words = stem.split("-")
+        pascal = "".join(w[:1].upper() + w[1:] for w in words)
+        n = len(re.findall(r"<" + pascal + r"\b", code)) * 2
+        n += len(re.findall(r"\b" + r"[\s-]?".join(map(re.escape, words)) + r"s?\b", text))
+        if n:
+            scores[stem] = n + 0.1 * len(words)  # prefer the more specific name (data-table over table)
+    pick = sorted(scores, key=lambda k: -scores[k])[:int(c.get("component_docs_max") or 4)]
+    if not pick:
+        return ""
+    cap = int(c.get("component_doc_max_chars") or 4000)
+    out = ""
+    for stem in pick:
+        body = docs[stem].read_text(encoding="utf-8", errors="replace")
+        if body.startswith("---"):
+            body = body.split("---", 2)[-1]
+        out += f"\n### component guide: {docs[stem].relative_to(ctx.root)}\n{body.strip()[:cap]}\n"
+    ctx.ev.emit("context.component_docs", components=pick)
+    return out
 
 
 def _check_time(deadline: float):
@@ -368,7 +426,8 @@ def _run(ctx, t, base, kws, deadline) -> str:
         if removal:
             mode_hint += (" This task REMOVES behaviour: delete the code and the tests that check the removed behaviour"
                           " (you may edit or delete those tests). Leave no dead code.")
-        mode_hint += agent_rules(ctx, list(sel) + list(t["new_files"]))
+        mode_hint += agent_rules(ctx, list(sel) + list(t["new_files"]),
+                                 " ".join(str(v) for v in t.values() if isinstance(v, (str, list))))
         if ctx.state.get("answers"):
             mode_hint += "\nCLARIFICATIONS FROM THE HUMAN:\n" + "\n".join(f"- {a}" for a in ctx.state["answers"]) + "\n"
         req = _reqs_for(ctx, t)[0]
