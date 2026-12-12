@@ -64,7 +64,7 @@ def guess_test_file(ctx, t: dict, sel: list[str]) -> str:
     if planned and is_test_path(planned) and not (Path(ctx.root) / planned).exists():
         return planned  # a new test file the planner named
     # Never append the acceptance test to an existing file: weak models rewrite or break the old tests there.
-    if planned and (Path(ctx.root) / planned).exists():
+    if planned and is_test_path(planned) and (Path(ctx.root) / planned).exists():
         pp = Path(planned)
         stem, suf = pp.stem, pp.suffix
         for marker in (".test", ".spec"):
@@ -75,7 +75,10 @@ def guess_test_file(ctx, t: dict, sel: list[str]) -> str:
         if stem.endswith("_test"):
             return str(pp.with_name(f"{stem[:-5]}_{t['id'].lower()}_test{suf}"))
         return str(pp.with_name(f"{stem}_{t['id'].lower()}{suf}"))
-    src = (sel or t["files"] or t["new_files"] or ["app"])[0]
+    if planned and not is_test_path(planned) and Path(planned).suffix:
+        src = planned  # the planner named a source file as the "test file": test next to it instead
+    else:
+        src = (sel or t["files"] or t["new_files"] or ["app"])[0]
     p = Path(src)
     fw = ctx.tc.get("framework")
     if fw == "pytest":

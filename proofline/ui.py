@@ -84,6 +84,28 @@ def _feed_text(kind: str, d: dict) -> str:
     return f"{kind.replace('.', ' ')}{': ' + rest if rest else ''}"[:200]
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _task_details(t: dict) -> dict:
+    """What the page's task pop-up shows: files, test, steps, dependencies, times and the last notes (no colour codes,
+    secrets masked, each note cut to 2,000 characters)."""
+    def strs(v, n=40):
+        return [str(x)[:300] for x in v[:n]] if isinstance(v, list) else []
+    steps = t.get("steps")
+    if isinstance(steps, str):  # sometimes stored as the text of a list
+        try:
+            import ast
+            steps = ast.literal_eval(steps) if steps.strip().startswith("[") else [steps]
+        except (ValueError, SyntaxError):
+            steps = [steps]
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None  # noqa: E731
+    return {"kind": str(t.get("kind") or ""), "files": strs(t.get("files")), "new_files": strs(t.get("new_files")),
+            "test_file": str(t.get("test_file") or ""), "steps": strs(steps if isinstance(steps, list) else []),
+            "deps": strs(t.get("deps")), "started_at": num(t.get("started_at")), "finished_at": num(t.get("finished_at")),
+            "notes": [redact(ANSI_RE.sub("", str(x)))[:2000] for x in (t.get("notes") or [])[-3:]]}
+
+
 class _Tail:
     """Reads only the new, complete lines of a growing jsonl file."""
 
@@ -217,7 +239,7 @@ class Snapshotter:
             live = None
         phase = st.get("phase") or "idle"
         tasks = [{"id": t.get("id"), "title": t.get("title", ""), "status": t.get("status", ""),
-                  "attempts": t.get("attempts", 0), "req_ids": t.get("req_ids", [])}
+                  "attempts": t.get("attempts", 0), "req_ids": t.get("req_ids", []), **_task_details(t)}
                  for t in st.get("tasks", []) if t.get("status") != "superseded"]
         running = next((t for t in tasks if t["status"] == "running"), None)
         hb_age = round(now - float(hb["ts"]), 1) if hb.get("ts") else None
@@ -383,7 +405,7 @@ class Control:
                 log = fh.read().decode("utf-8", "replace").splitlines()[-12:]
         except OSError:
             log = []
-        return {"running": running, "since": since if running else None, "log": log,
+        return {"running": running, "since": since if running else None, "log": log, "stopping": self.stopping,
                 "setup": {"gh_repo": self.cfg["cr"].get("gh_repo"), "hard_stop": r.get("hard_stop"),
                           "floor_url": (self.cfg.get("report") or {}).get("floor", {}).get("url"),
                           "brief_chars": len(brief.read_text(errors="replace")) if brief and brief.exists() else 0,
@@ -573,6 +595,116 @@ class Control:
         text = redact(text[-self.LOG_TAIL:])
         return 200, {"name": name, "label": label, "text": text, "missing": False, "truncated": truncated}
 
+    # ---- stop / restart: only the run.sh tree that runs THIS view's config, however it was started ----
+    RUN_SUBS = {"run", "watchdog", "doctor", "is-done", "note", "status"}
+
+    def run_pids(self) -> list[int]:
+        """run.sh processes for this config and everything below them. A process belongs to this run only if its own
+        config argument is this config file (relative arguments are resolved against that process's folder)."""
+        cfgp = str(Path(self.cfg["_path"]).resolve())
+        try:
+            out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            return []
+        procs = {}
+        for ln in out.splitlines():
+            parts = ln.split(None, 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                procs[int(parts[0])] = (int(parts[1]), parts[2])
+        me = os.getpid()
+
+        def cwd(pid):
+            try:
+                r = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5)
+                return next((x[1:] for x in r.stdout.splitlines() if x.startswith("n")), None)
+            except Exception:
+                return None
+
+        def names_cfg(pid, toks):
+            for t in toks:
+                if not t.endswith((".yaml", ".yml")):
+                    continue
+                if t.startswith("/"):
+                    if str(Path(t).resolve()) == cfgp:
+                        return True
+                elif Path(t).name == Path(cfgp).name:
+                    c = cwd(pid)
+                    if c and str((Path(c) / t).resolve()) == cfgp:
+                        return True
+            return False
+        roots = set()
+        for pid, (ppid, cmd) in procs.items():
+            toks = cmd.split()
+            if pid == me:
+                continue
+            is_sub = "-m" in toks and "proofline" in toks and any(t in self.RUN_SUBS for t in toks)
+            is_sh = any(t.endswith("run.sh") for t in toks)
+            if not (is_sub or is_sh) or not names_cfg(pid, toks):
+                continue
+            top = pid
+            while procs.get(procs.get(top, (0, ""))[0], (0, ""))[1] and \
+                    any(t.endswith("run.sh") for t in procs[procs[top][0]][1].split()):
+                top = procs[top][0]
+            roots.add(top)
+        kids: dict[int, list[int]] = {}
+        for pid, (ppid, _) in procs.items():
+            kids.setdefault(ppid, []).append(pid)
+        found, todo = [], list(roots)
+        while todo:
+            p = todo.pop()
+            if p in found or p == me:
+                continue
+            found.append(p)
+            todo.extend(kids.get(p, []))
+        return found
+
+    stopping = False
+
+    def _term_and_wait(self, pids: list[int], wait_s: float = 20.0):
+        for p in pids:
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                pass
+        end = time.time() + wait_s
+        while time.time() < end:
+            if self.proc is not None:
+                self.proc.poll()  # reap our own child so it does not linger as a zombie
+            if not self.run_pids():
+                return
+            time.sleep(0.3)
+        for p in self.run_pids():
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def stop(self, b=None, then_start: bool = False):
+        with self.lock:
+            if self.stopping:
+                return 409, {"error": "already stopping"}
+            pids = self.run_pids()
+            if pids:
+                self.stopping = True
+        if not pids:
+            if then_start:
+                return self.start({"fresh": True})
+            return 409, {"error": "no run of this config is running"}
+
+        def work():
+            try:
+                self._term_and_wait(pids)
+            finally:
+                self.stopping = False
+            if then_start:
+                time.sleep(1)
+                self.start({"fresh": True})
+        threading.Thread(target=work, daemon=True).start()
+        return 200, {"ok": True, "stopping": len(pids), "restart": then_start}
+
+    def restart(self, b=None):
+        return self.stop(b, then_start=True)
+
     def stop_for_tests(self):
         if self.proc and self.proc.poll() is None:
             os.killpg(self.proc.pid, signal.SIGTERM)
@@ -583,7 +715,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 8790) -> Threadi
     snap = Snapshotter(cfg)
     control = Control(cfg) if cfg.get("_path") else None
     actions = {"/api/setup": "setup", "/api/clone": "clone", "/api/start": "start", "/api/answer": "answer",
-               "/api/story": "story"}
+               "/api/story": "story", "/api/stop": "stop", "/api/restart": "restart"}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):

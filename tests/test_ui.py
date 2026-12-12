@@ -504,3 +504,86 @@ def test_saved_brief_comes_back_after_reload(tmp_path):
         assert su["brief"] == "Build the loan tracker.\nLine two."
     finally:
         srv.shutdown()
+
+
+def test_task_details_for_the_popup(tmp_path):
+    (tmp_path / "state.json").write_text(json.dumps({"phase": "tasks", "tasks": [{
+        "id": "T01", "title": "Reading list model", "status": "blocked", "attempts": 3, "req_ids": ["R2"],
+        "kind": "build", "files": ["backend/models/index.js"], "new_files": ["backend/migrations/x.js"],
+        "test_file": "backend/models/index.t01.test.js", "steps": "['Create model', 'Add migration']", "deps": ["T00"],
+        "started_at": 100.0, "finished_at": 200.0,
+        "notes": ["failed: \u001b[31mFAIL\u001b[39m key sk-abcdefghijklmnopqrstuvwxyz123456 " + "z" * 5000]}]}))
+    t = ui.Snapshotter(_cfg(tmp_path)).build()["tasks"][0]
+    assert t["files"] == ["backend/models/index.js"] and t["new_files"] == ["backend/migrations/x.js"]
+    assert t["test_file"].endswith("t01.test.js") and t["deps"] == ["T00"] and t["kind"] == "build"
+    assert t["steps"] == ["Create model", "Add migration"] and t["started_at"] == 100.0 and t["finished_at"] == 200.0
+    n = t["notes"][-1]
+    assert "\u001b" not in n and "FAIL" in n and "sk-abcdefghijklmnopqrstuvwxyz123456" not in n and len(n) <= 2000
+
+
+def _fake_run(tmp, cfg_path, name):
+    """A process tree shaped like run.sh: bash run.sh <cfg> -> python ... -m proofline run <abs cfg>."""
+    d = tmp / name
+    d.mkdir()
+    sh = d / "run.sh"
+    sh.write_text(f'#!/bin/bash\npython3 -c "import time; time.sleep(300)" -m proofline run {cfg_path} &\nwait\n')
+    sh.chmod(0o755)
+    return subprocess.Popen(["bash", str(sh), str(cfg_path)], cwd=d, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def test_stop_ends_only_this_configs_run_tree(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    other = tmp_path / "other.yaml"
+    other.write_text("x")
+    mine = _fake_run(tmp_path, cfg["_path"], "a")
+    theirs = _fake_run(tmp_path, other, "b")
+    try:
+        time.sleep(0.8)
+        pids = srv.control.run_pids()
+        assert mine.pid in pids and theirs.pid not in pids and len(pids) >= 2
+        code, res = _post(base, "/api/stop", {})
+        assert code == 200, res
+        for _ in range(50):
+            if mine.poll() is not None and not srv.control.run_pids():
+                break
+            time.sleep(0.2)
+        assert mine.poll() is not None and srv.control.run_pids() == []
+        assert theirs.poll() is None, "another config's run must keep running"
+        assert _post(base, "/api/stop", {})[0] == 409
+    finally:
+        for p in (mine, theirs):
+            try:
+                os.killpg(p.pid, 9)
+            except OSError:
+                pass
+        srv.shutdown()
+
+
+def test_restart_stops_a_terminal_run_then_starts_fresh(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    (tmp_path / "BRIEF.md").write_text("Build it.")
+    (tmp_path / "target" / ".git").mkdir(parents=True)
+    d = tmp_path / "term"
+    d.mkdir()
+    (d / "run.sh").write_text("#!/bin/bash\nsleep 300 &\nwait\n")
+    (d / "run.sh").chmod(0o755)
+    term = subprocess.Popen(["bash", "./run.sh", "../factory.yaml", "--fresh"], cwd=d, start_new_session=True)
+    asked = []
+    srv.control.run_cmd = lambda fresh: asked.append(fresh) or ["/bin/sleep", "30"]
+    try:
+        time.sleep(0.8)
+        assert term.pid in srv.control.run_pids()
+        assert _post(base, "/api/restart", {})[0] == 200
+        for _ in range(60):
+            if asked:
+                break
+            time.sleep(0.2)
+        assert term.poll() is not None and asked == [True]
+    finally:
+        try:
+            os.killpg(term.pid, 9)
+        except OSError:
+            pass
+        srv.control.stop_for_tests()
+        srv.shutdown()

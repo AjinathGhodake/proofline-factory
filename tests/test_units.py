@@ -405,3 +405,18 @@ def test_phantom_imports(tmp_path):
     assert phantom_imports(tmp_path, out, tf, []) == ["../app"]
     assert phantom_imports(tmp_path, "Cannot find module '../app'", tf, ["backend/app.js"]) == []  # planned
     assert phantom_imports(tmp_path, "Cannot find module 'supertest'", tf, []) == []  # a package, not a local file
+
+
+def test_test_file_name_is_always_a_test_file(tmp_path):
+    from types import SimpleNamespace
+    from proofline.toolchain import is_test_path
+    from proofline.worker import guess_test_file
+    (tmp_path / "backend" / "controllers").mkdir(parents=True)
+    (tmp_path / "backend" / "controllers" / "articles.js").write_text("module.exports = {}")
+    (tmp_path / "backend" / "controllers" / "users.test.js").write_text("test('x', () => {})")
+    ctx = SimpleNamespace(root=tmp_path, tc={"framework": "vitest"})
+    t = {"id": "T02", "test_file": "backend/controllers/articles.js", "files": ["backend/controllers/articles.js"], "new_files": []}
+    got = guess_test_file(ctx, t, [])
+    assert got == "backend/controllers/articles.t02.test.js" and is_test_path(got)
+    t["test_file"] = "backend/controllers/users.test.js"  # an existing test: a sibling, never appended to
+    assert guess_test_file(ctx, t, []) == "backend/controllers/users.t02.test.js"

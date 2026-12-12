@@ -72,10 +72,21 @@ input:focus,textarea:focus,button:focus-visible{outline:2px solid var(--yellow);
 .row>div{flex:1 1 160px}
 button{min-height:44px;padding:0 16px;border-radius:8px;border:0;font-family:inherit;font-weight:600;font-size:15px;background:var(--steel2);color:var(--ink);cursor:pointer}
 button.go{background:var(--yellow);color:#111;font-size:17px;padding:0 22px}
+button.danger{background:#8a1f1f;color:#fff}
 button:disabled{opacity:.45;cursor:not-allowed}
 .msg{font-size:14px;min-height:1.3em}.msg.err{color:#ff9a9a}.msg.ok{color:#9ff0c0}
 .ask{background:#3a2a08;border:2px solid var(--amber);border-radius:10px;padding:10px 12px;margin-bottom:12px}
 .ask ul{margin:6px 0;padding-left:20px}
+#tdlg{background:var(--steel);color:var(--ink);border:2px solid var(--yellow);border-radius:12px;padding:0;width:min(720px,94vw);max-height:86vh}
+#tdlg::backdrop{background:#000a}
+#tdlg .hd{display:flex;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+#tdlg .hd h3{margin:0;font-size:18px;flex:1}
+#tdlg .bd{padding:12px 16px;overflow:auto;max-height:calc(86vh - 60px)}
+#tdlg dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 14px;margin:0 0 10px;font-size:14px}
+#tdlg dt{color:var(--dim)}#tdlg dd{margin:0;word-break:break-word}
+#tdlg ul{margin:0;padding-left:18px}
+#tdlg pre{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#ffd6d6;white-space:pre-wrap;max-height:260px;overflow:auto;margin:6px 0}
+#boxes g, #tasks tr{cursor:pointer}
 #logbox{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;height:420px;overflow:auto;white-space:pre-wrap;margin:8px 0 0}
 #logs select{font-family:inherit;font-size:15px;min-height:44px;color:var(--ink);background:#0f1114;border:1px solid var(--line);border-radius:8px;padding:0 10px;max-width:100%}
 #runlog{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;max-height:160px;overflow:auto;white-space:pre-wrap;margin:8px 0 0}
@@ -134,6 +145,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
     <div>
       <div class="row" style="margin-top:0"><button id="b-start" class="go">▶ Start factory</button>
         <label class="chk" for="f-fresh"><input id="f-fresh" type="checkbox"> start fresh (move an old run aside)</label></div>
+      <div class="row"><button id="b-stop" type="button">■ Stop factory</button><button id="b-restart" type="button">↻ Restart fresh</button></div>
       <div id="m-start" class="msg"></div>
       <div id="c-checks" class="foot"></div>
       <pre id="runlog">no run started from here yet</pre>
@@ -166,6 +178,11 @@ button:disabled{opacity:.45;cursor:not-allowed}
     <p class="foot">Live view of the run directory, refreshed every second; the control room above is the only thing that acts. Checkpoint: <span id="green" class="num">none yet</span> · restarts <span id="restarts" class="num">0</span> · heartbeat <span id="hb" class="num">-</span></p>
   </section>
 </main>
+
+<dialog id="tdlg" aria-labelledby="td-title">
+  <div class="hd"><h3 id="td-title"></h3><span id="td-status"></span><button type="button" id="td-close" aria-label="Close">✕</button></div>
+  <div class="bd" id="td-body"></div>
+</dialog>
 
 <details id="logs" class="band" open>
   <summary><h2 style="display:inline">Logs</h2> <span class="foot">factory, commands, app and database; secrets are masked</span></summary>
@@ -201,7 +218,7 @@ const STATIONS = {
   dispatcher: {x: 250, y: 400, machine: 'mail'}, supervisor: {x: 600, y: 400, machine: 'clock'},
   reporter: {x: 950, y: 400, machine: 'press'}
 };
-const BELT_Y = 270, floor = $('floor'), boxLayer = svg('g'), workerEls = {};
+const BELT_Y = 270, floor = $('floor'), boxLayer = svg('g', {id: 'boxes'}), workerEls = {};
 const C = {steel: '#2a2e36', steel2: '#353a44', line: '#4a515e', yellow: '#ffc21a', skin: '#e8b98f', ink: '#e9eaec', dim: '#8b919c'};
 function drawFloor() {
   const defs = svg('defs');
@@ -287,7 +304,8 @@ function drawBoxes(tasks) {
     b.append(svg('text', {x: 15, y: 20, 'font-size': 10, 'text-anchor': 'middle', fill: '#111', 'font-weight': 700}, t.id));
     if (t.status === 'passed' || t.status === 'already-satisfied') b.append(svg('text', {x: 22, y: 8, 'font-size': 14, fill: '#0a7a3a', 'font-weight': 900}, '✓'));
     if (REJECTED.includes(t.status)) b.append(svg('text', {x: 22, y: 8, 'font-size': 14, fill: '#ff4d4d', 'font-weight': 900}, '✗'));
-    b.append(svg('title', {}, `${t.id}: ${t.title} (${t.status})`));
+    b.append(svg('title', {}, `${t.id}: ${t.title} (${t.status}) · click for details`));
+    b.addEventListener('click', () => openTask(t.id));
     boxLayer.append(b);
   });
 }
@@ -356,6 +374,9 @@ function render(s) {
   renderWorkers(s.workers);
   drawBoxes(s.tasks);
   renderTable('tasks', s.tasks.map(x => [x.id, x.title, {tag: x.status, text: x.status}, x.attempts, (x.req_ids || []).join(', ')]));
+  [...$('tasks').children].forEach((tr, i) => { const id = s.tasks[i].id; tr.tabIndex = 0; tr.title = 'click for details';
+    tr.addEventListener('click', () => openTask(id)); tr.addEventListener('keydown', e => { if (e.key === 'Enter') openTask(id); }); });
+  lastTasks = s.tasks; if ($('tdlg').open && openId) fillTask();
   renderTable('models', s.models.map(m => [m.model.split('/').slice(-1)[0], {tag: m.state, text: m.state.replace('_', ' ') + (m.until ? ' till ' + clock(m.until) : '')},
     `${m.calls} (${m.failed} failed)`, fmt(m.in_tokens + m.out_tokens), m.tok_per_s ? m.tok_per_s + ' tok/s' : '-']));
   renderThinking(s.live, s.now);
@@ -366,6 +387,31 @@ function render(s) {
     return li;
   }));
 }
+
+// ---------- task pop-up: everything the factory knows about one work order ----------
+let lastTasks = [], openId = null;
+function openTask(id) { openId = id; fillTask(); if (!$('tdlg').open) $('tdlg').showModal(); }
+function fillTask() {
+  const t = lastTasks.find(x => x.id === openId); if (!t) return;
+  $('td-title').textContent = `${t.id} · ${t.title}`;
+  $('td-status').replaceChildren(el('span', {class: 'tag ' + t.status}, t.status));
+  const list = a => { if (!a || !a.length) return document.createTextNode('-'); const u = el('ul'); a.forEach(x => u.append(el('li', {}, x))); return u; };
+  const took = t.started_at && t.finished_at ? ` (${Math.round((t.finished_at - t.started_at) / 60 * 10) / 10} min)` : '';
+  const rows = [
+    ['Kind', t.kind || '-'], ['Tries', String(t.attempts || 0)], ['Requirements', (t.req_ids || []).join(', ') || '-'],
+    ['Depends on', (t.deps || []).join(', ') || 'nothing'],
+    ['Started', t.started_at ? clockS(t.started_at) : 'not yet'], ['Finished', t.finished_at ? clockS(t.finished_at) + took : '-'],
+    ['Test', t.test_file || '-'], ['Files to change', list(t.files)], ['New files', list(t.new_files)], ['Steps', list(t.steps)],
+  ];
+  const dl = el('dl');
+  rows.forEach(([k, v]) => { const dd = el('dd'); if (typeof v === 'string') dd.textContent = v; else dd.append(v); dl.append(el('dt', {}, k), dd); });
+  const body = [dl];
+  if ((t.notes || []).length) { body.push(el('h4', {style: 'margin:6px 0 0'}, REJECTED.includes(t.status) ? 'Why it was rejected' : 'Notes')); t.notes.forEach(n => body.push(el('pre', {}, n))); }
+  $('td-body').replaceChildren(...body);
+}
+$('td-close').addEventListener('click', () => $('tdlg').close());
+$('tdlg').addEventListener('click', e => { if (e.target === $('tdlg')) $('tdlg').close(); });
+$('tdlg').addEventListener('close', () => { openId = null; });
 
 // ---------- AI telemetry ----------
 const clockS = ts => new Date(ts * 1000).toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit', second: '2-digit'});
@@ -485,6 +531,17 @@ async function act(path, body, msgId, btn) {
 $('b-save').onclick = () => act('/api/setup', {brief: $('f-brief').value, gh_repo: $('f-repo').value.trim(), hard_stop: $('f-stop').value, floor_url: $('f-floor').value.trim(), floor_token: $('f-token').value}, 'm-setup', $('b-save')).then(ok => { if (ok) { $('f-token').value = ''; clearDrafts(SETUP_FIELDS); } });
 $('b-clone').onclick = async () => { if (await act('/api/setup', {gh_repo: $('f-repo').value.trim()}, 'm-setup')) act('/api/clone', {}, 'm-setup', $('b-clone')); };
 $('b-start').onclick = () => act('/api/start', {fresh: $('f-fresh').checked}, 'm-start', $('b-start'));
+// stop and restart ask twice: the first click arms the button for 5 s, the second one acts
+function twoStep(btn, label, armed, path) {
+  let timer = null;
+  btn.onclick = () => {
+    if (!timer) { btn.textContent = armed; btn.classList.add('danger'); timer = setTimeout(() => { timer = null; btn.textContent = label; btn.classList.remove('danger'); }, 5000); return; }
+    clearTimeout(timer); timer = null; btn.textContent = label; btn.classList.remove('danger');
+    act(path, {}, 'm-start', btn);
+  };
+}
+twoStep($('b-stop'), '■ Stop factory', 'Really stop? Click again', '/api/stop');
+twoStep($('b-restart'), '↻ Restart fresh', 'Really restart fresh? Click again', '/api/restart');
 $('b-answer').onclick = async () => { if (await act('/api/answer', {text: $('ask-a').value}, 'm-answer', $('b-answer'))) { $('ask-a').value = ''; clearDrafts(['ask-a']); } };
 $('b-story').onclick = async () => { if (await act('/api/story', {text: $('f-story').value}, 'm-story', $('b-story'))) { $('f-story').value = ''; clearDrafts(['f-story']); } };
 function twelve(hm) {
@@ -501,11 +558,13 @@ function renderControl(c, human) {
     restoreDrafts();
   }
   $('c-lamp').className = 'lamp ' + (c.running ? 'ok' : '');
-  $('c-state').textContent = c.running ? 'factory running since ' + clock(c.since) : 'factory stopped';
-  $('b-start').disabled = c.running;
+  $('c-state').textContent = c.stopping ? 'stopping…' : c.running ? 'factory running' + (c.since ? ' since ' + clock(c.since) : '') : 'factory stopped';
+  $('b-start').disabled = c.running || c.stopping;
+  if (!$('b-stop').classList.contains('danger')) $('b-stop').disabled = !c.running || c.stopping;
+  $('b-restart').disabled = !!c.stopping;
   $('f-stop').disabled = c.running; $('b-story').disabled = !c.running;
   $('b-story').title = c.running ? '' : 'Start the factory first';
-  $('b-start').textContent = c.running ? '● Running' : (lastCtl && lastCtl.since ? '▶ Restart factory' : '▶ Start factory');
+  $('b-start').textContent = c.stopping ? 'stopping…' : c.running ? '● Running' : (lastCtl && lastCtl.since ? '▶ Start again' : '▶ Start factory');
   if (c.running) lastCtl = c;
   $('b-clone').textContent = su.cloned ? 'Cloned ✓' : 'Clone repo';
   $('t-state').textContent = su.floor_token_set ? '(saved ✓)' : '(not saved)';
