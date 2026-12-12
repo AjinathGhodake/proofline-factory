@@ -199,6 +199,11 @@ class LLM:
                     continue
                 except LLMError as e:
                     last = e
+                    if str(e).startswith(("http 401", "http 403")):  # wrong key: it will not fix itself mid-run
+                        self.breaker[ref] = [0, time.time() + 3600]
+                        if self.ev:
+                            self.ev.emit("llm.key_rejected", model=ref, error=str(e)[:200])
+                        continue
                     b = self.breaker.setdefault(ref, [0, 0])
                     b[0] += 1
                     if b[0] >= 3:
@@ -321,7 +326,7 @@ class LLM:
         err = None
         attempts = int(ep.get("retries") or self.m["retries"])
         if has_fallback:  # a later model can take the call: do not spend minutes on this one
-            attempts = min(attempts, int(self.m.get("retries_before_fallback", 2)))
+            attempts = min(attempts, int(ep.get("retries_before_fallback") or self.m.get("retries_before_fallback", 2)))
         timeout = float(ep.get("timeout_s") or self.m["timeout_s"])
         for attempt in range(attempts):
             if self.deadline and time.time() > self.deadline:
