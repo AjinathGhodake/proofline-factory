@@ -87,6 +87,17 @@ button:disabled{opacity:.45;cursor:not-allowed}
 #tdlg ul{margin:0;padding-left:18px}
 #tdlg pre{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#ffd6d6;white-space:pre-wrap;max-height:260px;overflow:auto;margin:6px 0}
 #boxes g, #tasks tr{cursor:pointer}
+#reqs .req{background:var(--steel);border-radius:10px;padding:8px 12px;margin:0 0 8px;border-left:5px solid var(--line);white-space:pre-wrap;font-size:14px}
+#reqs .req b{color:var(--yellow);margin-right:6px}
+#reqs .req.hl{border-left-color:var(--yellow);background:#3a3410}
+#reqs pre{background:#0b0c0e;border-radius:8px;padding:8px 10px;white-space:pre-wrap;font-size:13px}
+.rlink{background:none;border:0;min-height:0;padding:0 2px;color:#8fc7ff;text-decoration:underline;font-size:inherit;font-weight:400;cursor:pointer}
+#td-more h4{margin:14px 0 6px;color:var(--yellow)}
+#td-more ul.tr{list-style:none;padding:0;margin:4px 0;font:13px/1.5 ui-monospace,Menlo,monospace}
+#td-more ul.tr li.ok{color:#9ff0c0}#td-more ul.tr li.bad{color:#ffb3b3}
+#td-more details{background:#0b0c0e;border-radius:8px;padding:6px 10px;margin-top:6px}
+#td-more summary{cursor:pointer;color:var(--dim);font-size:13px}
+#td-more pre.code{color:#c9d1d9;max-height:420px}
 #logbox{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;height:420px;overflow:auto;white-space:pre-wrap;margin:8px 0 0}
 #logs select{font-family:inherit;font-size:15px;min-height:44px;color:var(--ink);background:#0f1114;border:1px solid var(--line);border-radius:8px;padding:0 10px;max-width:100%}
 #runlog{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;max-height:160px;overflow:auto;white-space:pre-wrap;margin:8px 0 0}
@@ -179,9 +190,15 @@ button:disabled{opacity:.45;cursor:not-allowed}
   </section>
 </main>
 
+<details id="reqs" class="band" open>
+  <summary><h2 style="display:inline">Requirements</h2> <span class="foot" id="rq-state">the spec the factory works from</span></summary>
+  <details id="rq-brief-box" style="margin:8px 0"><summary class="foot">Problem statement as given</summary><pre id="rq-brief"></pre></details>
+  <div id="rq-list"></div>
+</details>
+
 <dialog id="tdlg" aria-labelledby="td-title">
   <div class="hd"><h3 id="td-title"></h3><span id="td-status"></span><button type="button" id="td-close" aria-label="Close">✕</button></div>
-  <div class="bd" id="td-body"></div>
+  <div class="bd"><div id="td-body"></div><div id="td-more"></div></div>
 </dialog>
 
 <details id="logs" class="band" open>
@@ -374,6 +391,7 @@ function render(s) {
   renderWorkers(s.workers);
   drawBoxes(s.tasks);
   renderTable('tasks', s.tasks.map(x => [x.id, x.title, {tag: x.status, text: x.status}, x.attempts, (x.req_ids || []).join(', ')]));
+  [...$('tasks').children].forEach((tr, i) => { const rc = tr.lastChild; rc.replaceChildren(...reqLinks(s.tasks[i].req_ids)); });
   [...$('tasks').children].forEach((tr, i) => { const id = s.tasks[i].id; tr.tabIndex = 0; tr.title = 'click for details';
     tr.addEventListener('click', () => openTask(id)); tr.addEventListener('keydown', e => { if (e.key === 'Enter') openTask(id); }); });
   lastTasks = s.tasks; if ($('tdlg').open && openId) fillTask();
@@ -390,7 +408,62 @@ function render(s) {
 
 // ---------- task pop-up: everything the factory knows about one work order ----------
 let lastTasks = [], openId = null;
-function openTask(id) { openId = id; fillTask(); if (!$('tdlg').open) $('tdlg').showModal(); }
+function openTask(id) { openId = id; moreKey = ''; $('td-more').textContent = 'loading code and tests…'; fillTask(); loadMore(); if (!$('tdlg').open) $('tdlg').showModal(); }
+let moreKey = '';
+async function loadMore() {
+  const id = openId; if (!id) return;
+  try {
+    const r = await fetch('/api/task?id=' + encodeURIComponent(id), {headers: {'X-Proofline': '1'}});
+    const d = await r.json(); if (id !== openId) return;
+    const key = JSON.stringify(d); if (key === moreKey) return; moreKey = key;
+    if (!r.ok) { $('td-more').textContent = d.error || 'error'; return; }
+    const out = [];
+    out.push(el('h4', {}, 'Tests'));
+    if (d.tests_overall) out.push(el('div', {class: 'foot'}, `Whole suite: ${d.tests_overall.baseline ?? '-'} passing before the run · ` + (d.tests_overall.now != null ? `${d.tests_overall.now} passing at the last green checkpoint` : 'no green checkpoint yet')));
+    if (d.test_run) {
+      out.push(el('div', {}, `Last run ${d.test_run.when}: ${d.test_run.summary || 'no summary line'}`));
+      const ul = el('ul', {class: 'tr'});
+      d.test_run.items.forEach(i => ul.append(el('li', {class: i.ok ? 'ok' : 'bad'}, (i.ok ? '✓ ' : '× ') + i.name)));
+      if (d.test_run.items.length) out.push(ul);
+      if (d.test_run.failures.length) {
+        const fl = el('ul', {class: 'tr'});
+        d.test_run.failures.forEach(f => { const li = el('li', {class: 'bad'}, '× ' + f.name); li.append(el('div', {style: 'color:#ddd;padding-left:16px'}, f.error)); fl.append(li); });
+        out.push(el('div', {class: 'foot'}, 'Why they failed:'), fl);
+      }
+    } else out.push(el('div', {class: 'foot'}, d.test_file ? 'This test has not been run yet.' : 'No test file for this task.'));
+    if (d.test_source) { const det = el('details'); det.append(el('summary', {}, `Test file ${d.test_file}`), el('pre', {class: 'code'}, d.test_source)); out.push(det); }
+    out.push(el('h4', {}, d.code_kind === 'commit' ? 'Code: the commit' : d.code_kind === 'working tree' ? 'Code: work in progress (not committed yet)' : 'Code'));
+    if (d.code) { const det = el('details'); det.open = true; det.append(el('summary', {}, `${fmt(d.code.length)} characters · click to fold`), el('pre', {class: 'code'}, d.code)); out.push(det); }
+    else out.push(el('div', {class: 'foot'}, 'No code for this task: it has no commit (not started, or its change was discarded).'));
+    $('td-more').replaceChildren(...out);
+  } catch (e) { $('td-more').textContent = 'server not reachable'; }
+}
+setInterval(() => { if ($('tdlg').open && openId && !document.hidden) loadMore(); }, 5000);
+// ---------- requirements ----------
+function reqLinks(ids) {
+  const out = []; (ids || []).forEach((r, i) => { if (i) out.push(document.createTextNode(', ')); const a = el('button', {type: 'button', class: 'rlink', title: 'show requirement ' + r}, r); a.addEventListener('click', e => { e.stopPropagation(); showReq(r); }); out.push(a); });
+  return out;
+}
+function showReq(r) {
+  if ($('tdlg').open) $('tdlg').close();
+  $('reqs').open = true;
+  const n = document.getElementById('req-' + r); if (!n) return;
+  document.querySelectorAll('#reqs .req.hl').forEach(x => x.classList.remove('hl'));
+  n.classList.add('hl'); n.scrollIntoView({behavior: 'smooth', block: 'center'});
+}
+let reqKey = '';
+async function loadReqs() {
+  try {
+    const r = await fetch('/api/requirements', {headers: {'X-Proofline': '1'}});
+    const d = await r.json(); const key = JSON.stringify(d); if (key === reqKey) return; reqKey = key;
+    $('rq-state').textContent = d.version ? `version ${d.version}, ${d.sections.length} requirements` : 'not written yet: the Spec Writer creates it first';
+    $('rq-brief').textContent = d.brief || '';
+    const items = d.sections.length ? d.sections.map(x => { const dv = el('div', {class: 'req', id: 'req-' + x.id}); dv.append(el('b', {}, x.id), document.createTextNode(x.text)); return dv; })
+      : (d.text ? [el('pre', {}, d.text)] : []);
+    $('rq-list').replaceChildren(...items);
+  } catch (e) {}
+}
+loadReqs(); setInterval(() => { if (!document.hidden) loadReqs(); }, 15000);
 function fillTask() {
   const t = lastTasks.find(x => x.id === openId); if (!t) return;
   $('td-title').textContent = `${t.id} · ${t.title}`;
@@ -398,7 +471,7 @@ function fillTask() {
   const list = a => { if (!a || !a.length) return document.createTextNode('-'); const u = el('ul'); a.forEach(x => u.append(el('li', {}, x))); return u; };
   const took = t.started_at && t.finished_at ? ` (${Math.round((t.finished_at - t.started_at) / 60 * 10) / 10} min)` : '';
   const rows = [
-    ['Kind', t.kind || '-'], ['Tries', String(t.attempts || 0)], ['Requirements', (t.req_ids || []).join(', ') || '-'],
+    ['Kind', t.kind || '-'], ['Tries', String(t.attempts || 0)], ['Requirements', (t.req_ids || []).length ? (() => { const sp = el('span'); sp.append(...reqLinks(t.req_ids)); return sp; })() : '-'],
     ['Depends on', (t.deps || []).join(', ') || 'nothing'],
     ['Started', t.started_at ? clockS(t.started_at) : 'not yet'], ['Finished', t.finished_at ? clockS(t.finished_at) + took : '-'],
     ['Test', t.test_file || '-'], ['Files to change', list(t.files)], ['New files', list(t.new_files)], ['Steps', list(t.steps)],
@@ -507,7 +580,7 @@ function restoreDrafts() {
 }
 function clearDrafts(ids) { ids.forEach(id => store.del('draft:' + id)); }
 for (const id of DRAFT_FIELDS) $(id).addEventListener('input', () => store.set('draft:' + id, $(id).value));
-for (const id of ['control', 'logs']) {
+for (const id of ['control', 'logs', 'reqs']) {
   const d = $(id), open = store.get('open:' + id, null);
   if (open != null) d.open = open;
   d.addEventListener('toggle', () => store.set('open:' + id, d.open));

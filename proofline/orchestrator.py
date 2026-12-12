@@ -514,7 +514,9 @@ def phase_tasks(ctx: Ctx, watcher):
             ctx.ev.emit("phase.stop_new_tasks", at=clock())
             break
         pending = [x for x in st["tasks"] if x["status"] == "pending"]
-        t = next((x for x in pending if x.get("not_before", 0) <= time.time()), None)
+        ready = sorted((x for x in pending if x.get("not_before", 0) <= time.time()),
+                       key=lambda x: x.get("retries", 0))  # new work first; retries of failed tasks use idle time
+        t = ready[0] if ready else None
         if t is None and pending:  # only requeued tasks left: wait for their retry time
             time.sleep(5)
             continue

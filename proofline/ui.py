@@ -106,6 +106,47 @@ def _task_details(t: dict) -> dict:
             "notes": [redact(ANSI_RE.sub("", str(x)))[:2000] for x in (t.get("notes") or [])[-3:]]}
 
 
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_MARK_RE = re.compile(r"^\s*([✓✔√×✕✗])\s+(.+?)(?:\s+\d+(?:\.\d+)?\s*m?s)?\s*$")
+_FAIL_RE = re.compile(r"^\s*FAIL\s+(\S+)\s+(?:>\s+(.+)|\[.*\])\s*$")
+_SUM_RE = re.compile(r"^\s*Tests\s+.*\(\d+\)\s*$")
+
+
+def parse_test_output(text: str) -> dict:
+    """Pass/fail lines, the summary line and the first error line of each failure from vitest or jest output."""
+    lines = ANSI_RE.sub("", text).splitlines()
+    items, failures, summary = [], [], ""
+    for i, ln in enumerate(lines):
+        m = _MARK_RE.match(ln)
+        if m:
+            items.append({"ok": m.group(1) in "✓✔√", "name": m.group(2)[:300]})
+            continue
+        m = _FAIL_RE.match(ln)
+        if m:
+            name = m.group(2) or f"{m.group(1)} (the file did not load)"
+            err = next((x.strip() for x in lines[i + 1:i + 12] if x.strip() and not x.strip().startswith(("❯", "⎯"))), "")
+            failures.append({"name": name[:300], "error": err[:400]})
+            continue
+        if _SUM_RE.match(ln):
+            summary = ln.strip()
+    return {"items": items[:400], "failures": failures[:100], "summary": summary}
+
+
+def _last_block_for(log: Path, needle: str) -> str:
+    """The last command block in commands.log whose command line names `needle`."""
+    try:
+        with open(log, "rb") as fh:
+            fh.seek(max(0, log.stat().st_size - 6_000_000))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    for blk in reversed(text.split("\n===== ")):
+        cmd = next((ln for ln in blk.splitlines() if ln.startswith("$ ")), "")
+        if needle and needle in cmd:
+            return "===== " + blk
+    return ""
+
+
 class _Tail:
     """Reads only the new, complete lines of a growing jsonl file."""
 
@@ -552,6 +593,77 @@ class Control:
 
     logs_run = staticmethod(subprocess.run)
 
+    def requirements(self):
+        spec = Path(self.cfg["run"]["run_dir"]) / "spec"
+        vs = []
+        for f in spec.glob("requirements.v*.md") if spec.is_dir() else []:
+            m = re.match(r"requirements\.v(\d+)\.md$", f.name)
+            if m:
+                vs.append((int(m.group(1)), f))
+        if not vs:
+            return 200, {"version": None, "text": "", "sections": [], "brief": "", "versions": []}
+        vs.sort()
+        text = redact(vs[-1][1].read_text(errors="replace")[:300_000])
+        sections, cur = [], None
+        for ln in text.splitlines():
+            m = re.match(r"^#{1,3}\s*(R\d+[A-Za-z0-9.-]*)\b\s*:?\s*(.*)$", ln)
+            if m:
+                cur = {"id": m.group(1), "text": (m.group(2) + "\n") if m.group(2) else ""}
+                sections.append(cur)
+            elif cur is not None:
+                cur["text"] += ln + "\n"
+        for sct in sections:
+            sct["text"] = sct["text"].strip("\n")
+        try:
+            brief = redact((spec / "brief.md").read_text(errors="replace")[:100_000])
+        except OSError:
+            brief = ""
+        return 200, {"version": f"v{vs[-1][0]}", "text": text, "sections": sections, "brief": brief,
+                     "versions": [f"v{n}" for n, _ in vs]}
+
+    def task_detail(self, tid: str | None):
+        st = read_json(Path(self.cfg["run"]["run_dir"]) / "state.json", {}) or {}
+        t = next((x for x in st.get("tasks", []) if x.get("id") == tid), None) if tid else None
+        if t is None:
+            return 404, {"error": "no such task"}
+        repo = Path(self.cfg["run"]["repo"]).resolve()
+        cap = 150_000
+
+        def git(*a):
+            try:
+                r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, timeout=10)
+                return r.stdout if r.returncode == 0 else ""
+            except Exception:
+                return ""
+        sha = str(t.get("commit") or "")
+        if SHA_RE.match(sha):  # only a sha the factory stored, never a ref from the page
+            code, kind = git("show", "--stat", "--patch", "--format=commit %H%nDate:   %ad%n%n%B", sha), "commit"
+        elif t.get("status") == "running":
+            code = git("status", "--short") + "\n" + git("diff", "HEAD")
+            kind = "working tree"
+        else:
+            code, kind = "", "none"
+        if not code.strip():
+            code, kind = "", ("none" if kind != "working tree" else kind)
+        cut = len(code) > cap
+        code = redact(code[:cap]) + ("\n[… cut at 150 KB …]" if cut else "")
+        tf = str(t.get("test_file") or (t.get("tests_created") or [""])[0] or "")
+        src = ""
+        if tf:
+            f = (repo / tf).resolve()
+            if f.is_relative_to(repo) and f.is_file():
+                src = redact(f.read_text(errors="replace")[:100_000])
+        block = _last_block_for(Path(self.cfg["run"]["run_dir"]) / "logs" / "commands.log", tf) if tf else ""
+        run = parse_test_output(block) if block else None
+        if run is not None:
+            first = block.splitlines()[0] if block else ""
+            run["when"] = first.replace("=====", "").strip()[:80]
+            run["command"] = redact(next((ln[2:] for ln in block.splitlines() if ln.startswith("$ ")), ""))[:300]
+        b, g = st.get("baseline") or {}, st.get("last_green_tests") or {}
+        overall = {"baseline": b.get("passed"), "now": g.get("passed")} if (b or g) else None
+        return 200, {"id": tid, "code_kind": kind, "code": code, "test_file": tf if src else tf,
+                     "test_source": src, "test_run": run, "tests_overall": overall}
+
     def transcript(self, name: str | None):
         if not name or not TRANSCRIPT_RE.match(name):
             return 400, {"error": "unknown transcript"}
@@ -826,6 +938,13 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 8790) -> Threadi
                         return self._json(403, {"error": "forbidden"})
                     q = dict(p.split("=", 1) for p in self.path.partition("?")[2].split("&") if "=" in p)
                     self._json(*control.transcript(q.get("name")))
+                elif path in ("/api/requirements", "/api/task"):
+                    if self.headers.get("X-Proofline") != "1" or control is None:
+                        return self._json(403, {"error": "forbidden"})
+                    q = dict(p.split("=", 1) for p in self.path.partition("?")[2].split("&") if "=" in p)
+                    import urllib.parse
+                    self._json(*(control.requirements() if path == "/api/requirements"
+                                 else control.task_detail(urllib.parse.unquote(q.get("id", "")))))
                 elif path == "/api/logs":
                     if self.headers.get("X-Proofline") != "1" or control is None:
                         return self._json(403, {"error": "forbidden"})

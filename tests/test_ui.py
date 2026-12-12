@@ -660,3 +660,85 @@ def test_retry_after_reported_done_needs_extra_confirm(tmp_path):
     finally:
         srv.control.stop_for_tests()
         srv.shutdown()
+
+
+VITEST_FAIL = """
+===== 03:13:41 PM  exit=1  0.8s
+$ CI=1 npx vitest run backend/tests/m.test.js
+
+ RUN  v4.0.18 /x
+
+ \u001b[31m❯\u001b[39m backend/tests/m.test.js (3 tests | 2 failed) 39ms
+     ✓ keeps old rows 1ms
+     × should be defined 2ms
+     × rejects duplicates 37ms
+
+ FAIL  backend/tests/m.test.js > ReadingList model > should be defined
+AssertionError: expected undefined to be defined
+ ❯ backend/tests/m.test.js:5:3
+
+ FAIL  backend/tests/m.test.js > ReadingList model > rejects duplicates
+TypeError: Cannot read properties of undefined (reading 'create')
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+"""
+
+
+def test_parse_test_output_names_and_first_errors():
+    r = ui.parse_test_output(VITEST_FAIL)
+    assert [(i["ok"], i["name"]) for i in r["items"]][-3:] == [(True, "keeps old rows"), (False, "should be defined"),
+                                                               (False, "rejects duplicates")]
+    assert r["summary"] == "Tests  2 failed | 1 passed (3)"
+    f = {x["name"]: x["error"] for x in r["failures"]}
+    assert f["ReadingList model > should be defined"] == "AssertionError: expected undefined to be defined"
+    assert f["ReadingList model > rejects duplicates"].startswith("TypeError")
+    r = ui.parse_test_output(" FAIL  backend/tests/e.test.js [ backend/tests/e.test.js ]\nError: Cannot find module 'supertest'\n")
+    assert r["failures"] == [{"name": "backend/tests/e.test.js (the file did not load)", "error": "Error: Cannot find module 'supertest'"}]
+
+
+def _git(repo, *a):
+    subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+
+
+def test_task_code_tests_and_requirements(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    repo = tmp_path / "target"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "f@example.com")
+    _git(repo, "config", "user.name", "factory")
+    (repo / "m.test.js").write_text("test('x', () => {}) // sk-abcdefghijklmnopqrstuvwxyz123456\n")
+    (repo / "app.js").write_text("export const a = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "T01: add a")
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    (repo / "app.js").write_text("export const a = 2\n")  # uncommitted work of a running task
+    rd = tmp_path / "run"
+    (rd / "spec").mkdir(parents=True)
+    (rd / "logs").mkdir()
+    (rd / "spec" / "requirements.v1.md").write_text("# Requirements v1\n\n## R1\nold\n")
+    (rd / "spec" / "requirements.v2.md").write_text("# Requirements v2\n\n## R1\nUsers see a list.\n\n## R2\nEmpty list says so.\n")
+    (rd / "spec" / "brief.md").write_text("Build a list.")
+    (rd / "logs" / "commands.log").write_text(VITEST_FAIL.replace("backend/tests/m.test.js", "m.test.js"))
+    (rd / "state.json").write_text(json.dumps({"phase": "tasks", "baseline": {"passed": 12, "failed": 0},
+        "last_green_tests": {"passed": 20, "failed": 0}, "tasks": [
+        {"id": "T01", "status": "passed", "commit": sha, "test_file": "m.test.js"},
+        {"id": "T02", "status": "running", "test_file": "../../etc/passwd"},
+        {"id": "T03", "status": "passed", "commit": "HEAD; rm -rf /"}]}))
+    try:
+        code, r = _get(base, "/api/requirements")
+        assert code == 200 and r["version"] == "v2" and [s["id"] for s in r["sections"]] == ["R1", "R2"]
+        assert r["sections"][1]["text"].strip() == "Empty list says so." and r["brief"] == "Build a list."
+        code, t = _get(base, "/api/task?id=T01")
+        assert code == 200 and "T01: add a" in t["code"] and "app.js" in t["code"] and t["code_kind"] == "commit"
+        assert "abcdefghijklmnop" not in t["test_source"] and "test('x'" in t["test_source"]
+        assert t["test_run"]["summary"].startswith("Tests  2 failed") and t["tests_overall"] == {"baseline": 12, "now": 20}
+        code, t = _get(base, "/api/task?id=T02")
+        assert code == 200 and t["code_kind"] == "working tree" and "a = 2" in t["code"] and t["test_source"] == ""
+        code, t = _get(base, "/api/task?id=T03")
+        assert code == 200 and t["code"] == "" and t["code_kind"] == "none"
+        assert _get(base, "/api/task?id=T99")[0] == 404
+        assert _get(base, "/api/task?id=T01", header=False)[0] == 403
+    finally:
+        srv.shutdown()

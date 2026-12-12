@@ -433,3 +433,19 @@ def test_require_vitest_removed_when_globals_on(tmp_path):
     (tmp_path / "vitest.config.js").write_text("export default { test: {} }")
     t.write_text("const { it } = require('vitest');\n")
     assert normalize_test_imports(tmp_path, ["backend/tests/a.test.js"]) == []  # no globals: left alone
+
+
+def test_blocked_tasks_keep_retrying_up_to_the_limit():
+    import time as _t
+    from types import SimpleNamespace
+    from proofline import config as cm
+    from proofline.orchestrator import requeue_blocked
+    assert cm.DEFAULTS["tasks"]["retry_blocked"] == 3
+    st = {"tasks": [{"id": "T01", "status": "blocked", "notes": ["n"]}]}
+    ctx = SimpleNamespace(state=st, cfg={"tasks": {"retry_blocked": 3, "max_minutes": 12}}, save=lambda: None,
+                          stop_new_at=lambda: _t.time() + 3600, ev=SimpleNamespace(emit=lambda k, **d: None))
+    rounds = 0
+    while requeue_blocked(ctx):
+        rounds += 1
+        st["tasks"][0]["status"] = "blocked"  # failed again
+    assert rounds == 3 and st["tasks"][0]["retries"] == 3
