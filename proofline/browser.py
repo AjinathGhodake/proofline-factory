@@ -59,6 +59,58 @@ def _launch(pw):
             raise first
 
 
+def _descendants(pid: int) -> list[int]:
+    """Every process below pid (dev servers often start children in their own process groups)."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    kids: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        try:
+            c, pp = map(int, line.split())
+        except ValueError:
+            continue
+        kids.setdefault(pp, []).append(c)
+    seen, todo = [], [pid]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            if c not in seen:
+                seen.append(c)
+                todo.append(c)
+    return seen
+
+
+def stop_tree(proc):
+    """Stop the served app completely: its process group and every descendant, TERM then KILL."""
+    pids = _descendants(proc.pid)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except Exception:
+            pass
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except Exception:
+                pass
+        try:
+            proc.wait(8 if sig == signal.SIGTERM else 3)
+        except Exception:
+            pass
+        pids = [p for p in pids if _alive(p)]
+        if not pids and proc.poll() is not None:
+            break
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def check(cfg: dict, root, out_dir) -> dict:
     """Run the browser check. Never raises: problems come back in the result."""
     b = cfg.get("browser") or {}
@@ -148,15 +200,8 @@ def check(cfg: dict, root, out_dir) -> dict:
         res["problems"].append(f"browser check crashed: {type(e).__name__}: {e}"[:400])
         return res
     finally:
-        if proc and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(10)
-            except Exception:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    pass
+        if proc:
+            stop_tree(proc)
         if log:
             log.close()
         try:
