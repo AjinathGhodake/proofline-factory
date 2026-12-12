@@ -315,6 +315,17 @@ def write_test(ctx, t: dict, sel: list[str], kws, deadline: float, base: str):
                         "(check the exact relative path and export names), or from the planned new files.\n")
             ctx.git.reset_to(base)
             continue
+        ran = int(r.get("passed") or 0) + int(r.get("failed") or 0)
+        if not green and ran == 0 and not bad and not r.get("timed_out") and i == 0:
+            # the new test file did not even load (syntax, module system, setup): it is not a failing test yet
+            why = [ln.strip() for ln in re.sub(r"\x1b\[[0-9;]*m", "", r.get("output", "")).splitlines()
+                   if re.search(r"(Error|Cannot|cannot|SyntaxError|not defined|Unexpected)", ln)][:4]
+            ctx.ev.emit("task.test_did_not_load", task=t["id"], why=why)
+            feedback = ("\nPREVIOUS ATTEMPT FAILED: the test file did not load, so NO test ran:\n" + "\n".join(why) +
+                        "\nWrite it exactly like the EXAMPLE TEST (same import/require style, same framework imports, "
+                        "same setup). It must load and then FAIL on an assertion.\n" + env_hint(r.get("output", "")))
+            ctx.git.reset_to(base)
+            continue
         ctx.ev.emit("task.test_written", task=t["id"], files=applied, result=gates.summarize(r), green=green)
         return applied, snapshot, r, ("already" if green else "red")
     ctx.git.reset_to(base)
