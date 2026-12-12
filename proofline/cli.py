@@ -126,6 +126,9 @@ def cmd_doctor(a):
             ids = [m.get("id") for m in data.get("data", [])][:12]
             ok &= _check(True, f"endpoint {e['name']} reachable", ", ".join(map(str, ids)))
         except Exception as ex_:
+            if e.get("start_cmd"):  # a local server started only when the chain falls back to it
+                _check(True, f"endpoint {e['name']} not running: started on demand", e["start_cmd"].split()[0], critical=False)
+                continue
             ok &= _check(False, f"endpoint {e['name']} reachable", f"{url}: {ex_}")
     if r.get("push") and (repo / ".git").exists():
         p = subprocess.run(["git", "ls-remote", "--heads", r["remote"]], cwd=repo, capture_output=True, text=True, timeout=30)
