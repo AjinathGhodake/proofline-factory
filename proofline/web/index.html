@@ -47,6 +47,13 @@ td{padding:5px 6px;border-bottom:1px solid #ffffff10;vertical-align:top;overflow
 .tag.rate_limited,.tag.waiting,.tag.pending{background:#6b4a10;color:#ffe3b0}
 .tag.breaker,.tag.key_rejected,.tag.failed,.tag.reverted,.tag.blocked,.tag.stale{background:#6e1f1f;color:#ffd6d6}
 #models td:nth-child(4),#models td:nth-child(5){white-space:nowrap}
+#thinking{background:#0b0c0e;border-left:5px solid var(--yellow);border-radius:8px;padding:8px 10px;margin-bottom:16px}
+#thinking .hd{font-size:14px;color:var(--ink);margin-bottom:6px}
+#thinking pre{margin:0;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;white-space:pre-wrap;max-height:130px;overflow:auto}
+#calls td{white-space:nowrap;font-size:13px}#calls tr{cursor:pointer}#calls tr:hover td{background:#ffffff0d}#calls tr.sel td{background:#ffd23f22}
+#tview{margin-bottom:16px}#tview details{background:#0b0c0e;border-radius:8px;padding:6px 10px;margin-top:6px}
+#tview summary{cursor:pointer;color:var(--dim);font-size:13px}
+#tview pre{margin:6px 0 0;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;white-space:pre-wrap;max-height:320px;overflow:auto}
 #feed{list-style:none;margin:0;padding:0;max-height:440px;overflow:auto}
 #feed li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;padding:6px 0;border-bottom:1px solid #ffffff10;font-size:14px}
 #feed .t{color:var(--dim)}
@@ -69,6 +76,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .msg{font-size:14px;min-height:1.3em}.msg.err{color:#ff9a9a}.msg.ok{color:#9ff0c0}
 .ask{background:#3a2a08;border:2px solid var(--amber);border-radius:10px;padding:10px 12px;margin-bottom:12px}
 .ask ul{margin:6px 0;padding-left:20px}
+#logbox{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;height:420px;overflow:auto;white-space:pre-wrap;margin:8px 0 0}
+#logs select{font-family:inherit;font-size:15px;min-height:44px;color:var(--ink);background:#0f1114;border:1px solid var(--line);border-radius:8px;padding:0 10px;max-width:100%}
 #runlog{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;max-height:160px;overflow:auto;white-space:pre-wrap;margin:8px 0 0}
 .chk{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:14px}.chk input{width:auto;min-height:20px}
 @keyframes type{0%,100%{transform:translateY(0)}50%{transform:translateY(3px)}}
@@ -147,11 +156,28 @@ button:disabled{opacity:.45;cursor:not-allowed}
   <section>
     <h2>Power supply: models</h2>
     <div class="panel scroll"><table><thead><tr><th>Model</th><th>State</th><th>Calls</th><th>Tokens</th><th>Speed</th></tr></thead><tbody id="models"></tbody></table></div>
+    <h2>Now thinking</h2>
+    <div id="thinking"><div class="hd" id="th-hd">nobody is waiting on a model right now</div><pre id="th-text"></pre></div>
+    <h2>AI calls, live</h2>
+    <div class="panel scroll" style="max-height:360px;overflow:auto"><table><thead><tr><th>Time</th><th>Who</th><th>Model</th><th>In / out</th><th>Took</th><th>tok/s</th><th>Result</th></tr></thead><tbody id="calls"></tbody></table></div>
+    <div id="tview" hidden><h2 style="margin-top:0">Call <span id="tv-name"></span> <button type="button" id="tv-close" style="min-height:32px;font-size:13px">close</button></h2><div id="tv-body"></div></div>
     <h2>Floor log</h2>
     <div class="panel"><ul id="feed"></ul></div>
     <p class="foot">Live view of the run directory, refreshed every second; the control room above is the only thing that acts. Checkpoint: <span id="green" class="num">none yet</span> · restarts <span id="restarts" class="num">0</span> · heartbeat <span id="hb" class="num">-</span></p>
   </section>
 </main>
+
+<details id="logs" class="band" open>
+  <summary><h2 style="display:inline">Logs</h2> <span class="foot">factory, commands, app and database; secrets are masked</span></summary>
+  <div class="row">
+    <label for="l-name" style="margin:0">Show</label>
+    <select id="l-name" aria-label="Which log"></select>
+    <label class="chk"><input type="checkbox" id="l-follow" checked> follow the end</label>
+    <button id="l-refresh" type="button">Refresh</button>
+    <span id="l-state" class="foot"></span>
+  </div>
+  <pre id="logbox" tabindex="0" aria-live="off">pick a log</pre>
+</details>
 
 <script>
 {
@@ -332,6 +358,8 @@ function render(s) {
   renderTable('tasks', s.tasks.map(x => [x.id, x.title, {tag: x.status, text: x.status}, x.attempts, (x.req_ids || []).join(', ')]));
   renderTable('models', s.models.map(m => [m.model.split('/').slice(-1)[0], {tag: m.state, text: m.state.replace('_', ' ') + (m.until ? ' till ' + clock(m.until) : '')},
     `${m.calls} (${m.failed} failed)`, fmt(m.in_tokens + m.out_tokens), m.tok_per_s ? m.tok_per_s + ' tok/s' : '-']));
+  renderThinking(s.live, s.now);
+  renderCalls(s.calls || [], s.workers);
   $('feed').replaceChildren(...s.feed.slice(0, 80).map(f => {
     const li = el('li', {class: /failed|rejected|reverted|breaker|error|rate_limited/.test(f.kind) ? 'bad' : /green|passed|push/.test(f.kind) ? 'good' : ''});
     li.append(el('span', {class: 't num'}, f.ts ? clock(f.ts) : ''), el('span', {}, f.text));
@@ -339,8 +367,81 @@ function render(s) {
   }));
 }
 
+// ---------- AI telemetry ----------
+const clockS = ts => new Date(ts * 1000).toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit', second: '2-digit'});
+function renderThinking(live, now) {
+  if (!live) { $('th-hd').textContent = 'nobody is waiting on a model right now'; $('th-text').textContent = ''; return; }
+  const secs = Math.max(0, Math.round((now || Date.now() / 1000) - live.started));
+  $('th-hd').textContent = `${live.tag} · ${String(live.model).split('/').slice(-1)[0]} · ${secs} s · ${fmt(live.est_tokens)} tokens so far`;
+  const pre = $('th-text'); pre.textContent = live.tail || '…'; pre.scrollTop = pre.scrollHeight;
+}
+let selCall = null;
+function renderCalls(calls, workers) {
+  const names = Object.fromEntries((workers || []).map(w => [w.id, w.name]));
+  $('calls').replaceChildren(...calls.map(c => {
+    const tr = el('tr', c.transcript ? {tabindex: '0', title: 'show prompt and reply'} : {});
+    if (c.transcript && c.transcript === selCall) tr.className = 'sel';
+    const res = c.result === 'failed' ? {tag: 'failed', text: 'failed' + (c.error ? ': ' + c.error.slice(0, 40) : '')}
+      : {tag: c.result === 'cached' ? 'cached' : 'passed', text: c.result + (c.attempt > 1 ? ` (try ${c.attempt})` : '')};
+    [c.ts ? clockS(c.ts) : '', `${names[c.worker] || c.worker || ''} · ${c.tag}`, String(c.model).split('/').slice(-1)[0],
+     `${fmt(c.in)} / ${fmt(c.out)}`, c.latency ? c.latency.toFixed(1) + ' s' : '-', c.tok_s || '-', res].forEach(v => {
+      const td = el('td'); if (v && v.tag) td.append(el('span', {class: 'tag ' + v.tag}, v.text)); else td.textContent = v; tr.append(td);
+    });
+    if (c.transcript) {
+      const open = () => showTranscript(c.transcript);
+      tr.addEventListener('click', open);
+      tr.addEventListener('keydown', e => { if (e.key === 'Enter') open(); });
+    }
+    return tr;
+  }));
+}
+async function showTranscript(name) {
+  selCall = name; $('tview').hidden = false; $('tv-name').textContent = name; $('tv-body').textContent = 'loading…';
+  try {
+    const r = await fetch('/api/transcript?name=' + encodeURIComponent(name), {headers: {'X-Proofline': '1'}});
+    const d = await r.json();
+    if (!r.ok) { $('tv-body').textContent = d.error || 'error'; return; }
+    const parts = d.messages.map(m => [m.role === 'system' ? 'System prompt' : m.role === 'user' ? 'Prompt' : m.role, m.content, false]);
+    parts.push(['Reply', d.reply, true]);
+    $('tv-body').replaceChildren(...parts.map(([title, text, open]) => {
+      const det = el('details'); if (open) det.open = true;
+      det.append(el('summary', {}, `${title} · ${fmt(text.length)} characters`), el('pre', {}, text));
+      return det;
+    }));
+  } catch (e) { $('tv-body').textContent = 'server not reachable'; }
+}
+$('tv-close').addEventListener('click', () => { $('tview').hidden = true; selCall = null; });
+
 // ---------- control room ----------
 let filled = false, lastCtl = null;
+async function loadLogNames() {
+  try {
+    const r = await fetch('/api/logs', {headers: {'X-Proofline': '1'}});
+    const d = await r.json(); const sel = $('l-name');
+    for (const n of d.names || []) { const o = document.createElement('option'); o.value = n.name; o.textContent = n.label; sel.appendChild(o); }
+    sel.value = 'console'; loadLog();
+  } catch (e) { $('l-state').textContent = 'server not reachable'; }
+}
+let logBusy = false;
+async function loadLog() {
+  const name = $('l-name').value; if (!name || logBusy) return;
+  logBusy = true;
+  try {
+    const r = await fetch('/api/logs?name=' + encodeURIComponent(name), {headers: {'X-Proofline': '1'}});
+    const d = await r.json(); const box = $('logbox');
+    if (!r.ok) { $('l-state').textContent = d.error || 'error'; return; }
+    const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    const top = box.scrollTop;
+    box.textContent = d.missing ? 'nothing written yet' : (d.truncated ? '[… earlier lines cut, showing the last 200 KB …]\n' : '') + d.text;
+    if ($('l-follow').checked || atEnd) box.scrollTop = box.scrollHeight; else box.scrollTop = top;
+    $('l-state').textContent = 'updated ' + new Date().toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit', second: '2-digit'});
+  } catch (e) { $('l-state').textContent = 'server not reachable'; }
+  finally { logBusy = false; }
+}
+$('l-name').addEventListener('change', () => { $('l-follow').checked = true; loadLog(); });
+$('l-refresh').addEventListener('click', loadLog);
+setInterval(() => { if ($('logs').open && !document.hidden) loadLog(); }, 3000);
+loadLogNames();
 async function act(path, body, msgId, btn) {
   const m = $(msgId); m.className = 'msg'; m.textContent = 'working…'; if (btn) btn.disabled = true;
   try {

@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .protocol import find_block_repeat, find_loop, strip_think
-from .util import atomic_write
+from .util import atomic_write, redact
 
 
 class LLMError(Exception):
@@ -298,8 +298,9 @@ class LLM:
         finally:
             self._live_clear()
 
-    def _live_write(self, chars: int, started: float):
-        """Progress of the reply in flight, for `proofline ui`: tag, model and size only, never keys or headers."""
+    def _live_write(self, chars: int, started: float, parts=None):
+        """Progress of the reply in flight, for `proofline ui`: tag, model, size and the redacted last ~400 characters
+        of the reply; never keys or headers."""
         try:
             now = time.time()
             if now - getattr(self, "_live_last", 0.0) < 1.0:
@@ -308,7 +309,8 @@ class LLM:
             tag, model = getattr(self, "_live_ctx", ("", ""))
             atomic_write(self.run_dir / "live.json", json.dumps(
                 {"tag": tag, "model": model, "started": round(started, 3), "chars": chars,
-                 "est_tokens": chars // 4, "ts": round(now, 3)}))
+                 "est_tokens": chars // 4, "ts": round(now, 3),
+                 "tail": redact("".join(parts[-300:])[-400:]) if parts else ""}))
         except Exception:
             pass
 
@@ -340,7 +342,7 @@ class LLM:
             if delta.get("content"):
                 parts.append(delta["content"])
                 size += len(delta["content"])
-                self._live_write(size, t_start)
+                self._live_write(size, t_start, parts)
                 if size >= next_check:  # stop a degenerate repetition loop instead of paying for it
                     next_check = size + 400
                     text = "".join(parts)
@@ -427,7 +429,7 @@ class LLM:
                 pt = int(usage.get("prompt_tokens") or 0) or sum(len(m["content"]) for m in messages) // 4
                 ct = int(usage.get("completion_tokens") or 0) or len(text) // 4
                 self._log(model=ref, tag=tag, ok=True, cached=False, latency=round(lat, 2), prompt_tokens=pt,
-                          completion_tokens=ct, attempt=attempt + 1, estimated_tokens=not usage,
+                          completion_tokens=ct, attempt=attempt + 1, estimated_tokens=not usage, transcript=f"{self.n:04d}-{tag or 'call'}.json",
                           **({"loop_cut_chars": self.last_loop_cut} if self.last_loop_cut else {}))
                 return Reply(text, ref, lat, pt, ct)
             except DeadlineHit:

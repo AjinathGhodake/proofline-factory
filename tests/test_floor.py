@@ -114,3 +114,29 @@ def test_reports_use_own_user_agent(tmp_path, monkeypatch):
     assert fl.post(cfg, {"type": "pipeline", "stages": ["a"]}) == 202
     assert got[0]["ua"] == fl.USER_AGENT and not got[0]["ua"].startswith("Python-urllib")
     srv.shutdown()
+
+
+def test_standby_beats_until_the_run_reports(tmp_path, monkeypatch):
+    import json as _j
+    import time as _t
+    from proofline import floor as fl
+    srv, got = board()
+    monkeypatch.setenv("FACTORY_TOKEN", "t")
+    rd = tmp_path / "run"
+    rd.mkdir()
+    cfg = {"run": {"run_dir": str(rd)}, "report": {"floor": {"url": f"http://127.0.0.1:{srv.server_port}/v1/events",
+                                                             "interval_s": 0.2}}}
+    calls = {"n": 0}
+
+    def stop():  # the run starts reporting after a few heartbeats
+        calls["n"] += 1
+        if calls["n"] == 6:
+            (rd / "heartbeat.json").write_text(_j.dumps({"ts": _t.time()}))
+        return calls["n"] > 200
+    n = fl.standby(cfg, stop=stop)
+    kinds = [g["type"] for g in got]
+    assert kinds[0] == "pipeline" and kinds.count("heartbeat") == n >= 1 and "done" not in kinds
+    hb = [g for g in got if g["type"] == "heartbeat"][0]
+    assert hb["status"] == "working" and hb["now"].startswith("Factory online") and hb["human_interventions"] == 0
+    assert fl.run_active(cfg) and calls["n"] < 200
+    srv.shutdown()

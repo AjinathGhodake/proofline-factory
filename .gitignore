@@ -4,3 +4,8 @@ __pycache__/
 .pytest_cache/
 factory.yaml
 .env
+
+# rehearsal-only files
+factory.rehearsal.yaml
+BRIEF.rehearsal.md
+BRIEF.md

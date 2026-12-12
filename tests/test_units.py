@@ -349,3 +349,15 @@ def test_component_docs_follow_the_task_and_the_code(tmp_path):
     picked = [d for k, d in events if k == "context.component_docs"][0]["components"]
     assert picked[0] == "button" or "data-table" in picked
     assert worker.agent_rules(ctx, ["apps/api/src/orders.ts"], "data table") == ""
+
+
+def test_command_log_redacts_and_keeps_latest(tmp_path):
+    from proofline.util import CmdResult, log_command, redact
+    assert "llm_" in redact("token llm_abcdefghijkl here") and "abcdefghijkl" not in redact("token llm_abcdefghijkl here")
+    assert "SECRETVALUE" not in redact("//npm.example.com/:_authToken=SECRETVALUE")
+    log_command(tmp_path, "pnpm install", CmdResult(0, "done\nAuthorization: Bearer sk-abcdefghij123\n", 3.2))
+    log_command(tmp_path, "CI=1 pnpm test", CmdResult(1, "Tests 1 failed | 4 passed (5)\n", 9.0))
+    log = (tmp_path / "commands.log").read_text()
+    assert "$ pnpm install" in log and "exit=1" in log and "abcdefghij123" not in log
+    assert "4 passed" in (tmp_path / "test-latest.log").read_text()
+    assert "pnpm install" in (tmp_path / "install-latest.log").read_text()

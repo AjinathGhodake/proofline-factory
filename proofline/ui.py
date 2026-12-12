@@ -16,7 +16,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .util import read_json
+from .util import read_json, redact
 
 LIVE_STALE_S = 30
 WORKERS = [  # id, name, station
@@ -58,10 +58,13 @@ def _feed_text(kind: str, d: dict) -> str:
         "task.test_written": f"Test Writer: failing test ready for {task}",
         "task.localized": f"Coder found the files for {task}",
         "task.loop_guard": f"Supervisor cut a repetition loop on {task}",
-        "llm.rate_limited": f"{model} is rate-limited, skipped for {int(d.get('cool_s') or 0)} s",
+        "llm.rate_limited": f"{model} is rate-limited: switching to the next model for {int(d.get('cool_s') or 0)} s",
         "llm.breaker_open": f"{model} keeps failing, breaker open",
         "llm.key_rejected": f"{model} rejected the key, skipped for an hour",
         "llm.waiting_for_models": f"All models cooling down, waiting {d.get('seconds', '')} s",
+        "llm.endpoint_started": f"Started the local backup model ({d.get('endpoint', '')})",
+        "context.agent_rules": f"Gave the coder the repo's rules: {', '.join(map(str, d.get('files') or []))}",
+        "context.component_docs": f"Gave the coder the UI kit rules + guides: {', '.join(map(str, d.get('components') or []))}",
         "llm.invalid_output": f"Model output did not parse ({d.get('tag', '')}), asking again",
         "cr.noticed": f"Dispatcher: new story {d.get('cr', '')} from {d.get('source', '')}",
         "cr.applied": f"Planner re-planned for {d.get('cr', '')}",
@@ -132,6 +135,7 @@ class Snapshotter:
         self.calls_tail = _Tail(self.rd / "llm_calls.jsonl")
         self.events_tail = _Tail(self.rd / "events.jsonl")
         self.events = deque(maxlen=300)
+        self.calls = deque(maxlen=60)
         self.totals = {"calls": 0, "ok": 0, "failed": 0, "cached": 0, "in_tokens": 0, "out_tokens": 0, "latency": 0.0}
         self.models: dict[str, dict] = {}
         self.by_worker: dict[str, dict] = {w[0]: {"tokens": 0, "calls": 0} for w in WORKERS}
@@ -149,6 +153,13 @@ class Snapshotter:
             self._reset()
             self.calls_tail.replaced(), self.events_tail.replaced()
         for r in self.calls_tail.new():
+            res = "cached" if r.get("cached") else ("ok" if r.get("ok") else "failed")
+            pt_, ct_, lat_ = int(r.get("prompt_tokens") or 0), int(r.get("completion_tokens") or 0), float(r.get("latency") or 0)
+            self.calls.append({"ts": r.get("ts"), "tag": str(r.get("tag") or ""), "worker": worker_for_tag(str(r.get("tag") or "")),
+                               "model": str(r.get("model") or "?"), "in": pt_, "out": ct_, "latency": lat_,
+                               "tok_s": round(ct_ / lat_, 1) if lat_ > 0 else 0, "result": res,
+                               "attempt": r.get("attempt"), "error": redact(str(r.get("error") or ""))[:160],
+                               "transcript": r.get("transcript") if TRANSCRIPT_RE.match(str(r.get("transcript") or "")) else None})
             t, m = self.totals, self._model(str(r.get("model") or "?"))
             t["calls"] += 1
             if r.get("cached"):
@@ -278,7 +289,7 @@ class Snapshotter:
             "crs": [{"id": c.get("id"), "status": c.get("status"), "source": c.get("source"), "green": bool(c.get("green_at"))}
                     for c in st.get("crs", [])],
             "human": dict(self.human), "restarts": st.get("restarts", 0), "heartbeat_age": hb_age,
-            "live": live, "workers": workers,
+            "live": live, "workers": workers, "calls": list(reversed(self.calls)),
             "feed": [{"ts": e.get("ts"), "kind": e.get("kind", ""), "text": _feed_text(e.get("kind", ""), e.get("data") or {})}
                      for e in list(self.events)[-100:]][::-1],
         }
@@ -286,6 +297,7 @@ class Snapshotter:
 
 PAGE = Path(__file__).parent / "web" / "index.html"
 HERE = Path(__file__).resolve().parent.parent
+TRANSCRIPT_RE = re.compile(r"^\d{4}-[A-Za-z0-9_.-]{1,80}\.json$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
 TIME_RE = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
 
@@ -494,6 +506,72 @@ class Control:
             "human.intervention", what=f"story added by a human: {text.splitlines()[0][:120]}", via="ui", file=f.name)
         return 200, {"ok": True, "file": f.name}
 
+    # ---- logs: the page asks for a name from this fixed list, never a path ----
+    LOG_TAIL = 200_000
+
+    def _log_sources(self) -> dict:
+        run = Path(self.cfg["run"]["run_dir"])
+        repo = Path(self.cfg["run"]["repo"])
+        tr = sorted((run / "transcripts").glob("*.json")) if (run / "transcripts").is_dir() else []
+        return {
+            "console": ("Factory console (run.sh)", run / "logs" / "console.log"),
+            "commands": ("Commands: install, tests, types, build", run / "logs" / "commands.log"),
+            "install": ("Latest install output", run / "logs" / "install-latest.log"),
+            "test": ("Latest test output", run / "logs" / "test-latest.log"),
+            "last": ("Latest other command", run / "logs" / "last-latest.log"),
+            "serve": ("App dev server (browser check)", repo / "factory-logs" / "browser" / "serve.log"),
+            "browser": ("Browser check result", repo / "factory-logs" / "browser" / "report.json"),
+            "transcript": ("Latest model call (prompt and reply)", tr[-1] if tr else run / "transcripts" / "-"),
+            "mlx": ("Local model server", Path.home() / ".proofline" / "mlx-server.log"),
+            "docker": ("App and database containers (docker compose logs)", None),
+        }
+
+    logs_run = staticmethod(subprocess.run)
+
+    def transcript(self, name: str | None):
+        if not name or not TRANSCRIPT_RE.match(name):
+            return 400, {"error": "unknown transcript"}
+        f = Path(self.cfg["run"]["run_dir"]) / "transcripts" / name
+        try:
+            if f.stat().st_size > 2_000_000:
+                return 413, {"error": "transcript too large to show"}
+            d = json.loads(redact(f.read_text(encoding="utf-8", errors="replace")))
+        except (OSError, ValueError):
+            return 404, {"error": "transcript not found"}
+        msgs = [{"role": str(m.get("role", "")), "content": str(m.get("content", ""))[-60_000:]}
+                for m in (d.get("messages") or []) if isinstance(m, dict)]
+        return 200, {"model": d.get("model"), "tag": d.get("tag"), "messages": msgs, "reply": str(d.get("reply") or "")[-60_000:]}
+
+    def logs(self, name: str | None):
+        src = self._log_sources()
+        if not name:
+            return 200, {"names": [{"name": k, "label": v[0]} for k, v in src.items()]}
+        if name not in src:
+            return 400, {"error": "unknown log"}
+        label, path = src[name]
+        if name == "docker":
+            repo = Path(self.cfg["run"]["repo"])
+            if not any((repo / f).is_file() for f in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")):
+                return 200, {"name": name, "label": label, "text": "", "missing": True, "truncated": False}
+            try:
+                r = self.logs_run(["docker", "compose", "logs", "--tail", "200", "--no-color"], cwd=str(repo),
+                                  env={**os.environ, "DOCKER_CONTEXT": "desktop-linux"}, capture_output=True,
+                                  text=True, timeout=10)
+                text = (r.stdout or "") + (r.stderr or "")
+            except Exception as e:
+                text = f"docker compose logs failed: {type(e).__name__}"
+        else:
+            try:
+                size = path.stat().st_size
+                with open(path, "rb") as fh:
+                    fh.seek(max(0, size - self.LOG_TAIL))
+                    text = fh.read().decode("utf-8", "replace")
+            except OSError:
+                return 200, {"name": name, "label": label, "text": "", "missing": True, "truncated": False}
+        truncated = len(text) > self.LOG_TAIL or (name != "docker" and size > self.LOG_TAIL)
+        text = redact(text[-self.LOG_TAIL:])
+        return 200, {"name": name, "label": label, "text": text, "missing": False, "truncated": truncated}
+
     def stop_for_tests(self):
         if self.proc and self.proc.poll() is None:
             os.killpg(self.proc.pid, signal.SIGTERM)
@@ -532,6 +610,16 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 8790) -> Threadi
             try:
                 if path in ("/", "/index.html"):
                     self._send(200, "text/html; charset=utf-8", PAGE.read_bytes())
+                elif path == "/api/transcript":
+                    if self.headers.get("X-Proofline") != "1" or control is None:
+                        return self._json(403, {"error": "forbidden"})
+                    q = dict(p.split("=", 1) for p in self.path.partition("?")[2].split("&") if "=" in p)
+                    self._json(*control.transcript(q.get("name")))
+                elif path == "/api/logs":
+                    if self.headers.get("X-Proofline") != "1" or control is None:
+                        return self._json(403, {"error": "forbidden"})
+                    q = dict(p.split("=", 1) for p in self.path.partition("?")[2].split("&") if "=" in p)
+                    self._json(*control.logs(q.get("name")))
                 elif path == "/api/snapshot":
                     s = snap.build()
                     s["control"] = control.status() if control else None

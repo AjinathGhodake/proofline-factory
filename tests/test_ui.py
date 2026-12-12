@@ -1,6 +1,7 @@
 """The factory UI: live progress while a reply streams, the snapshot, and the read-only server."""
 import json
 import os
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,9 @@ def test_live_json_written_and_cleared(tmp_path):
     last = json.loads(seen[-1])
     assert last["tag"] == "T2-edit1" and last["model"] == "event/qwen3-coder-next"
     assert last["chars"] > 0 and last["est_tokens"] == last["chars"] // 4
+    assert last["tail"] and last["tail"] in "abcd" * 10 + "efgh" * 10 + "ijkl" * 10 + "mnop" * 10 and len(last["tail"]) <= 400
+    calls = [json.loads(x) for x in (tmp_path / "llm_calls.jsonl").read_text().splitlines()]
+    assert calls[-1]["transcript"] == "0001-T2-edit1.json" and (tmp_path / "transcripts" / "0001-T2-edit1.json").exists()
     assert all("SECRET" not in s and "Authorization" not in s for s in seen)
     assert not (tmp_path / "live.json").exists(), "live.json must be removed when the call ends"
 
@@ -406,5 +410,86 @@ def test_freeze_time_locked_while_running_and_story_needs_a_run(tmp_path):
         assert code == 409 and "freeze" in res["error"].lower()
         assert _post(base, "/api/setup", {"gh_repo": "-x/y"})[0] == 400
         assert _post(base, "/api/setup", {"brief": 5})[0] == 400
+    finally:
+        srv.shutdown()
+
+
+def _get(base, path, header=True):
+    req = urllib.request.Request(base + path, headers={"X-Proofline": "1"} if header else {})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}") if e.headers.get_content_type() == "application/json" else {}
+
+
+def test_logs_allowlist_tail_and_redaction(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    logs = tmp_path / "run" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "console.log").write_text("x" * 300_000 + "\nkey sk-abcdefghijklmnopqrstuvwxyz123456 end\n")
+    try:
+        code, res = _get(base, "/api/logs?name=console")
+        assert code == 200 and res["truncated"] is True and len(res["text"]) <= 200_000
+        assert "sk-abcdefghijklmnopqrstuvwxyz123456" not in res["text"] and "end" in res["text"]
+        assert _get(base, "/api/logs?name=console", header=False)[0] == 403
+        assert _get(base, "/api/logs?name=../../etc/passwd")[0] == 400
+        code, res = _get(base, "/api/logs?name=test")
+        assert code == 200 and res["missing"] is True and res["text"] == ""
+        code, res = _get(base, "/api/logs")
+        assert code == 200 and "console" in [n["name"] for n in res["names"]]
+    finally:
+        srv.shutdown()
+
+
+def test_docker_logs_run_in_repo_with_context(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    (tmp_path / "target").mkdir()
+    (tmp_path / "target" / "docker-compose.yml").write_text("services: {}\n")
+    seen = {}
+
+    def fake(cmd, **kw):
+        seen.update(cmd=cmd, cwd=kw.get("cwd"), ctx=kw.get("env", {}).get("DOCKER_CONTEXT"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="db  | ready token=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", stderr="")
+    srv.control.logs_run = fake
+    try:
+        code, res = _get(base, "/api/logs?name=docker")
+        assert code == 200 and "ready" in res["text"] and "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in res["text"]
+        assert seen["cmd"][:3] == ["docker", "compose", "logs"] and seen["cwd"] == str(tmp_path / "target")
+        assert seen["ctx"] == "desktop-linux"
+    finally:
+        srv.shutdown()
+
+
+def test_snapshot_lists_recent_calls_newest_first(tmp_path):
+    _jsonl(tmp_path / "llm_calls.jsonl", [
+        {"model": "event/m1", "tag": "T1-test", "ok": True, "cached": False, "latency": 2.0, "prompt_tokens": 100,
+         "completion_tokens": 40, "attempt": 1, "transcript": "0001-T1-test.json", "ts": 1000.0},
+        {"model": "event/m1", "tag": "T1-edit1", "ok": False, "error": "http 429", "ts": 1001.0},
+    ])
+    s = ui.Snapshotter(_cfg(tmp_path)).build()
+    assert [c["tag"] for c in s["calls"]] == ["T1-edit1", "T1-test"]
+    assert s["calls"][1]["transcript"] == "0001-T1-test.json" and s["calls"][1]["worker"] == "test_writer"
+    assert s["calls"][0]["result"] == "failed"
+
+
+def test_model_events_in_plain_words():
+    assert ui._feed_text("llm.endpoint_started", {"endpoint": "local"}) == "Started the local backup model (local)"
+    t = ui._feed_text("context.component_docs", {"components": ["table", "dialog"]})
+    assert "table" in t and "dialog" in t
+    assert "rules" in ui._feed_text("context.agent_rules", {"files": ["AGENTS.md"]})
+
+
+def test_transcript_endpoint_names_only_and_redacted(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    td = tmp_path / "run" / "transcripts"
+    td.mkdir(parents=True)
+    (td / "0003-T1-edit1.json").write_text(json.dumps({"model": "m", "tag": "T1-edit1", "messages": [
+        {"role": "user", "content": "use key sk-abcdefghijklmnopqrstuvwxyz123456"}], "reply": "done"}))
+    try:
+        code, res = _get(base, "/api/transcript?name=0003-T1-edit1.json")
+        assert code == 200 and res["reply"] == "done" and "sk-abcdefghijklmnopqrstuvwxyz123456" not in json.dumps(res)
+        assert _get(base, "/api/transcript?name=../state.json")[0] == 400
+        assert _get(base, "/api/transcript?name=0003-T1-edit1.json", header=False)[0] == 403
     finally:
         srv.shutdown()

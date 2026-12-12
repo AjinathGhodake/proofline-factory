@@ -20,7 +20,7 @@ from . import browser, floor
 from .report import write_handover, write_pack
 from .spec import diff_requirements, make_requirements, plan_tasks, requirements_md
 from .toolchain import detect, is_test_path, wrap
-from .util import clock, read_json, run as run_cmd, trim_output, write_json
+from .util import clock, log_command, read_json, run as run_cmd, trim_output, write_json
 from .worker import fix_regression, run_task
 
 DONE_STATES = ("passed", "already-satisfied")
@@ -53,7 +53,9 @@ class Ctx:
     # -- execution
     def sh(self, cmd: str, timeout: float):
         c, env = wrap(cmd, self.root, self.cfg["exec"], self.container)
-        return run_cmd(c, self.root, timeout, env)
+        res = run_cmd(c, self.root, timeout, env)
+        log_command(self.run_dir / "logs", cmd, res)
+        return res
 
     def files(self) -> list[str]:
         return list_files(self.root)

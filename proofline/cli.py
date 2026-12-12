@@ -238,6 +238,19 @@ def cmd_status(a):
     return 0
 
 
+def cmd_standby(a):
+    """Keep the scoreboard tile alive before the run; exits by itself once the run reports."""
+    cfg = _cfg(a.config)
+    from . import floor
+    if not floor.enabled(cfg):
+        print("scoreboard off: set report.floor.url and the token")
+        return 1
+    print("standby heartbeats every", int(floor._cfg(cfg).get("interval_s") or 60), "s until the run reports", flush=True)
+    n = floor.standby(cfg, " ".join(a.message) or "Factory online, waiting for the problem statement")
+    print(f"standby: handed over to the run after {n} heartbeats")
+    return 0
+
+
 def cmd_note(a):
     cfg = _cfg(a.config)
     from .evidence import Evidence
@@ -306,6 +319,9 @@ def main(argv=None):
     p.add_argument("config", nargs="?", default="factory.yaml")
     p.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1; only change it on purpose")
     p.add_argument("--port", type=int, default=8790)
+    p = sub.add_parser("standby")
+    p.add_argument("config", nargs="?", default="factory.yaml")
+    p.add_argument("message", nargs="*")
     p = sub.add_parser("note")
     p.add_argument("config")
     p.add_argument("kind")
@@ -313,7 +329,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     fn = {"init": cmd_init, "doctor": cmd_doctor, "probe": cmd_probe, "run": cmd_run, "watchdog": cmd_watchdog,
           "finalize": cmd_finalize, "report": cmd_report, "verify": cmd_verify, "status": cmd_status,
-          "note": cmd_note, "is-done": cmd_is_done, "answer": cmd_answer, "browse": cmd_browse, "ui": cmd_ui}[a.cmd]
+          "note": cmd_note, "is-done": cmd_is_done, "answer": cmd_answer, "browse": cmd_browse, "ui": cmd_ui,
+          "standby": cmd_standby}[a.cmd]
     sys.exit(fn(a) or 0)
 
 

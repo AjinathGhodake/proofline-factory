@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -106,3 +107,34 @@ def trim_output(text: str, max_chars: int = 6000) -> str:
     if len(out) > max_chars:
         out = out[: max_chars // 3] + "\n... [trimmed] ...\n" + out[-(2 * max_chars) // 3:]
     return out
+
+
+_SECRET = re.compile(r"(llm_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
+                     r"|_authToken=\S+|Bearer\s+\S+|xox[a-z]-[A-Za-z0-9-]{8,})")
+
+
+def redact(text: str) -> str:
+    """Mask things that look like keys or tokens before text is written to a log someone may read or share."""
+    return _SECRET.sub(lambda m: m.group(0)[:4] + "…[redacted]", text)
+
+
+def log_command(log_dir, cmd: str, res, max_chars: int = 20000, max_bytes: int = 20_000_000):
+    """Append one command, its exit code, duration and output (tail) to log_dir/commands.log; also keep the last
+    output of each kind (install / test / other) in its own file. Never raises."""
+    try:
+        d = Path(log_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        out = res.out if len(res.out) <= max_chars else "[… earlier output cut …]\n" + res.out[-max_chars:]
+        head = (f"\n===== {time.strftime('%I:%M:%S %p')}  exit={res.code}  {res.duration:.1f}s"
+                f"{'  TIMED OUT' if getattr(res, 'timed_out', False) else ''}\n$ {cmd}\n")
+        text = redact(head + out.rstrip() + "\n")
+        log = d / "commands.log"
+        if log.exists() and log.stat().st_size > max_bytes:
+            log.replace(d / "commands.1.log")
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(text)
+        low = cmd.lower()
+        kind = "install" if "install" in low else "test" if any(k in low for k in ("test", "vitest", "jest", "pytest")) else "last"
+        (d / f"{kind}-latest.log").write_text(text, encoding="utf-8")
+    except Exception:
+        pass

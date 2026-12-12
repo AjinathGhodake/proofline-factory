@@ -198,6 +198,34 @@ class Reporter:
             pass
 
 
+def run_active(cfg: dict, fresh_s: float = 120) -> bool:
+    """A factory run is reporting for itself: its heartbeat file is recent."""
+    hb = Path(cfg["run"]["run_dir"]) / "heartbeat.json"
+    try:
+        return time.time() - hb.stat().st_mtime < fresh_s
+    except OSError:
+        return False
+
+
+def standby(cfg: dict, message: str = "Factory online, waiting for the problem statement",
+            stop=lambda: False) -> int:
+    """Before a run: keep the scoreboard tile alive (it marks a team STALLED after 3 quiet minutes) with an honest
+    heartbeat. Hands over as soon as a run's own reporter is active. Returns the number of heartbeats sent."""
+    if not enabled(cfg):
+        return 0
+    interval = float(_cfg(cfg).get("interval_s") or 60)
+    post(cfg, {"type": "pipeline", "stages": STAGES, "stage": STAGES[0]})
+    n = 0
+    while not stop() and not run_active(cfg):
+        post(cfg, {"type": "heartbeat", "stage": STAGES[0], "status": "working", "now": message[:200],
+                   "agents_active": 0, "human_interventions": 0, "progress": {"done": 0, "total": 0}})
+        n += 1
+        end = time.time() + interval
+        while time.time() < end and not stop() and not run_active(cfg):
+            time.sleep(2)
+    return n
+
+
 def send_done(cfg: dict, message: str) -> int | None:
     try:
         hb = snapshot(cfg)
