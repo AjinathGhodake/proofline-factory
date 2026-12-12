@@ -68,3 +68,46 @@ def test_5xx_on_first_model_tries_twice_then_falls_through(tmp_path, monkeypatch
     assert r.model == "event/q" and hits == ["down", "down", "ok"]
     for s in srvs:
         s.shutdown()
+
+
+def test_start_cmd_launches_server_only_when_needed(tmp_path):
+    import socket
+    import sys
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    srv = tmp_path / "srv.py"
+    srv.write_text(f"""
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, obj):
+        b = json.dumps(obj).encode(); self.send_response(200)
+        self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
+    def do_GET(self): self._send({{"data": [{{"id": "m"}}]}})
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._send({{"choices": [{{"message": {{"content": "local hello"}}}}]}})
+HTTPServer(("127.0.0.1", {port}), H).serve_forever()
+""")
+    hits = []
+    ok = server("ok", hits)
+    cfg = {"models": {"endpoints": [
+        {"name": "event", "base_url": f"http://127.0.0.1:{ok.server_port}/v1"},
+        {"name": "local", "base_url": f"http://127.0.0.1:{port}/v1", "start_cmd": f"{sys.executable} {srv}",
+         "start_log": str(tmp_path / "local.log"), "start_wait_s": 20}],
+        "roles": {"edit": ["event/q", "local/m"]}, "max_concurrency": 1, "retries": 2, "timeout_s": 5,
+        "temperature": 0.1, "max_tokens": 50, "context_tokens": 8000}}
+    llm = LLM(cfg, tmp_path)
+    assert llm.chat("edit", [{"role": "user", "content": "hi"}]).model == "event/q"
+    assert not llm._started, "the local server must not start while the first model works"
+    ok.shutdown()
+    ok.server_close()
+    try:
+        r = llm.chat("edit", [{"role": "user", "content": "again"}])
+        assert r.model == "local/m" and r.text == "local hello" and llm._started == {"local"}
+    finally:
+        import subprocess
+        subprocess.run(["pkill", "-f", str(srv)])

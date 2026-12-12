@@ -144,6 +144,8 @@ class LLM:
         self.last_had_reasoning = False
         self.last_loop_cut = 0
         self.beat = None  # set by the orchestrator: heartbeat callback during long calls
+        self._start_lock = threading.Lock()
+        self._started: set[str] = set()
 
     # -- routing
     def has_key(self, ref: str) -> bool:
@@ -223,6 +225,41 @@ class LLM:
             self._beat(f"waiting {wait:.0f}s for models")
             time.sleep(wait)
         raise LLMError(f"all models failed for role {role}: {last}")
+
+    def _ensure_started(self, ep: dict):
+        """An endpoint with start_cmd (e.g. a local model server) is started only when a call first falls back to it."""
+        cmd = ep.get("start_cmd")
+        if not cmd:
+            return
+        url = ep["base_url"].rstrip("/") + "/models"
+
+        def up() -> bool:
+            try:
+                with urllib.request.urlopen(url, timeout=3):
+                    return True
+            except Exception:
+                return False
+
+        with self._start_lock:
+            if up():
+                return
+            if ep["name"] not in self._started:
+                import subprocess
+                self._started.add(ep["name"])
+                log = Path(os.path.expanduser(ep.get("start_log") or "~/.proofline/" + ep["name"] + "-server.log"))
+                log.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.Popen(cmd, shell=True, stdout=open(log, "ab"), stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+                if self.ev:
+                    self.ev.emit("llm.endpoint_started", endpoint=ep["name"], cmd=cmd[:200])
+            end = time.time() + float(ep.get("start_wait_s", 180))
+            while time.time() < end:
+                if self.deadline and time.time() > self.deadline:
+                    raise DeadlineHit("run deadline reached while starting a model server")
+                if up():
+                    return
+                self._beat(f"starting {ep['name']} model server")
+                time.sleep(3)
 
     def _beat(self, note: str):
         if self.beat:
@@ -323,6 +360,7 @@ class LLM:
         if api_key:
             headers["Authorization"] = "Bearer " + api_key
         data_bytes = json.dumps(body).encode()
+        self._ensure_started(ep)
         err = None
         attempts = int(ep.get("retries") or self.m["retries"])
         if has_fallback:  # a later model can take the call: do not spend minutes on this one
