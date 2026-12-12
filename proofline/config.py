@@ -27,7 +27,7 @@ DEFAULTS = {
         "no_verify": True,          # skip repo git hooks (they can hang a hands-off run)
     },
     "models": {
-        "endpoints": [],            # [{name, base_url, api_key_env|api_key_file|api_key, headers, extra_body, path}]
+        "endpoints": [],            # [{name, base_url, api_key_env|api_key_file|api_key, headers, extra_body, path, timeout_s, retries}]
         "roles": {},                # {plan: ["endpoint/model", ...], edit: [...], review: [...]}
         "max_concurrency": 2,
         "timeout_s": 180,
@@ -35,6 +35,7 @@ DEFAULTS = {
         "max_tokens": 4096,
         "context_tokens": 32768,
         "retries": 4,
+        "retries_before_fallback": 2,  # attempts on a model that has a fallback after it (429: none, moves on at once)
         "max_call_s": 900,          # cap on one streamed reply
     },
     "exec": {

@@ -84,6 +84,14 @@ class Reply:
     cached: bool = False
 
 
+class RateLimited(Exception):
+    """A rate limit on a model that has a fallback after it: move on at once instead of waiting."""
+
+    def __init__(self, msg: str, cool_s: float):
+        super().__init__(msg)
+        self.cool_s = cool_s
+
+
 def endpoint_key(ep: dict) -> str:
     """The key from api_key_env, else api_key_file (a 0600 file holding only the key), else api_key."""
     if ep.get("api_key_env") and os.environ.get(ep["api_key_env"]):
@@ -174,17 +182,21 @@ class LLM:
         last = None
         for _round in range(3):
             tried = False
-            for ref in self.models_for(role):
-                b = self.breaker.get(ref)
-                if b and b[1] > time.time():
-                    continue
+            refs = [r for r in self.models_for(role) if not (self.breaker.get(r) and self.breaker[r][1] > time.time())]
+            for i, ref in enumerate(refs):
                 tried = True
                 try:
-                    r = self._call(ref, messages, mt, temp, tag)
+                    r = self._call(ref, messages, mt, temp, tag, has_fallback=i < len(refs) - 1)
                     self.breaker[ref] = [0, 0]
                     return r
                 except (EgressBlocked, DeadlineHit):
                     raise
+                except RateLimited as e:
+                    last = LLMError(str(e))
+                    self.breaker[ref] = [0, time.time() + e.cool_s]
+                    if self.ev:
+                        self.ev.emit("llm.rate_limited", model=ref, cool_s=round(e.cool_s), error=str(e)[:200])
+                    continue
                 except LLMError as e:
                     last = e
                     b = self.breaker.setdefault(ref, [0, 0])
@@ -278,7 +290,7 @@ class LLM:
                 raise DeadlineHit("run deadline reached while streaming")
         return "".join(parts), usage
 
-    def _call(self, ref, messages, max_tokens, temperature, tag) -> Reply:
+    def _call(self, ref, messages, max_tokens, temperature, tag, has_fallback: bool = False) -> Reply:
         ep_name, model = ref.split("/", 1)
         ep = self.endpoints[ep_name]
         url = ep["base_url"].rstrip("/") + ep.get("path", "/chat/completions")
@@ -307,7 +319,11 @@ class LLM:
             headers["Authorization"] = "Bearer " + api_key
         data_bytes = json.dumps(body).encode()
         err = None
-        for attempt in range(int(self.m["retries"])):
+        attempts = int(ep.get("retries") or self.m["retries"])
+        if has_fallback:  # a later model can take the call: do not spend minutes on this one
+            attempts = min(attempts, int(self.m.get("retries_before_fallback", 2)))
+        timeout = float(ep.get("timeout_s") or self.m["timeout_s"])
+        for attempt in range(attempts):
             if self.deadline and time.time() > self.deadline:
                 raise DeadlineHit("run deadline reached")
             self._beat(f"model call {tag} attempt {attempt + 1}")
@@ -318,7 +334,7 @@ class LLM:
                     req = urllib.request.Request(url, data=data_bytes, headers=headers, method="POST")
                     kw = {"context": self.ctx} if url.startswith("https") else {}
                     self.last_loop_cut = 0
-                    with urllib.request.urlopen(req, timeout=float(self.m["timeout_s"]), **kw) as resp:
+                    with urllib.request.urlopen(req, timeout=timeout, **kw) as resp:
                         raw_text, usage = self._read(resp, ep, t0)
                 self.last_had_reasoning = "<think>" in raw_text.lower()
                 text = strip_think(raw_text)
@@ -350,13 +366,19 @@ class LLM:
                     detail = ""
                 err = f"http {e.code}: {detail}"
                 if e.code == 429:
-                    self.limiter.throttle()
                     ra = e.headers.get("Retry-After") if e.headers else None
+                    ra_s = None
                     if ra:
                         try:
-                            wait = min(60.0, float(ra))
+                            ra_s = float(ra)
+                            wait = min(60.0, ra_s)
                         except ValueError:
                             pass
+                    if has_fallback:
+                        self._log(model=ref, tag=tag, ok=False, error=err[:300], attempt=attempt + 1)
+                        daily = any(k in detail.lower() for k in ("per-day", "per day", "daily", "quota"))
+                        raise RateLimited(f"{ref}: {err}", 3600.0 if daily else max(120.0, ra_s or 0))
+                    self.limiter.throttle()
                 elif e.code in (400, 401, 403, 404, 413, 422):
                     self._log(model=ref, tag=tag, ok=False, error=err, attempt=attempt + 1)
                     self.note_outcome(False)
