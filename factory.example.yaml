@@ -1,0 +1,55 @@
+# Proofline factory config. Copy to factory.yaml (gitignored) and fill in.
+run:
+  repo: ../target                 # the repository to work on, already cloned (private is fine: use gh auth / a token)
+  brief: ./BRIEF.md               # the problem statement, pasted verbatim
+  hard_stop: "16:30"              # local time the code freezes; new work stops 30 min before, report 8 min before
+  push: true                      # push main at every green checkpoint and at the end
+  remote: origin
+  # author_name / author_email default to "Proofline Factory" <proofline-factory@users.noreply.github.com>
+
+models:
+  # Any OpenAI-compatible endpoint works (vLLM, Ollama, OpenRouter, Groq, NIM, ...). Switching is one line.
+  endpoints:
+    - name: shared
+      base_url: http://REPLACE-ME:8000/v1
+      api_key_env: SHARED_API_KEY
+      # extra_body: {chat_template_kwargs: {enable_thinking: false}}   # Qwen3 on vLLM: switch thinking off
+  roles:
+    plan: [shared/REPLACE-MODEL]  # first = preferred; the rest is the fallback chain
+    edit: [shared/REPLACE-MODEL]
+  max_concurrency: 2              # halves itself on HTTP 429, creeps back up after successes
+  timeout_s: 180
+  max_tokens: 4096
+  context_tokens: 32768           # set from `proofline probe`
+
+exec:
+  mode: host                      # host | docker
+  image: null
+  install: auto                   # or explicit, e.g. "pnpm install && docker compose up -d && pnpm db:reset"
+  test: auto                      # pnpm workspaces: runs each package's own test script
+  test_one: auto
+  lint: auto                      # e.g. "pnpm -r --if-present typecheck" to gate every task on types
+  lint_blocking: false
+
+cr:                               # new stories arriving during the run
+  gh_repo: null                   # "owner/repo": new GitHub issues become change requests
+  inbox: ~/proofline-inbox        # manual fallback: drop a story here as a file
+  git_ref: null
+  git_remotes: []
+  urls: []
+  poll_s: 10
+  expect_count: 99                # keep watching for new stories until new work stops (stories are worth points)
+
+tasks:
+  max_attempts: 3
+  max_minutes: 12
+  max_tasks: 12
+
+report:
+  title: Proofline run report
+  team: ""
+  floor:                          # live status board; off unless url and the token env var are set
+    url: null                     # e.g. http://SERVER:8787/v1/events
+    token_env: FACTORY_TOKEN
+    interval_s: 60
+    deploy_url: null
