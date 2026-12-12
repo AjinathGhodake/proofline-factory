@@ -93,3 +93,17 @@ def test_browser_check_reports_app_down(tmp_path):
     from proofline.browser import check
     r = check({"browser": {"url": "http://127.0.0.1:9/", "serve": "exit 3", "ready_timeout_s": 5}}, tmp_path, tmp_path / "o")
     assert not r["ok"] and ("did not answer" in " ".join(r["problems"]) or r["skipped"])
+
+
+def test_late_answer_applies_to_later_tasks(tmp_path):
+    from proofline.orchestrator import absorb_late_answer, answer_path
+    ctx, cfg = fake_ctx(tmp_path, wait_s=1)
+    ask_human(ctx)  # times out
+    assert not ctx.state.get("answers")
+    assert absorb_late_answer(ctx) is False
+    answer_path(cfg).write_text("Use 422 when the list is full")
+    assert absorb_late_answer(ctx) is True and ctx.state["answers"] == ["Use 422 when the list is full"]
+    assert "422" in clarifications(ctx)
+    assert absorb_late_answer(ctx) is False  # applied once
+    kinds = [json.loads(l)["kind"] for l in (ctx.run_dir / "events.jsonl").read_text().splitlines()]
+    assert kinds[-1] == "human.answer_applied"

@@ -278,6 +278,25 @@ def ask_human(ctx: Ctx):
     ctx.ev.emit("human.no_answer", decision="kept the assumptions above, on purpose")
 
 
+def absorb_late_answer(ctx) -> bool:
+    """An answer sent after the question's wait ran out still counts: it is applied from the next task on."""
+    st = ctx.state
+    if not st.get("asked"):
+        return False
+    ap = answer_path(ctx.cfg)
+    try:
+        ans = ap.read_text(encoding="utf-8").strip() if ap.exists() else ""
+    except OSError:
+        return False
+    if not ans or ans in (st.get("answers") or []):
+        return False
+    st.setdefault("answers", []).append(ans)
+    ctx.ev.emit("human.answer_applied", text=ans[:500], late=True,
+                note="answer arrived after the wait; applies to the tasks that start from now")
+    ctx.save()
+    return True
+
+
 def clarifications(ctx) -> str:
     ans = ctx.state.get("answers") or []
     return ("\nCLARIFICATIONS FROM THE HUMAN (these override any assumption):\n" + "\n".join(f"- {a}" for a in ans) + "\n") if ans else ""
@@ -490,6 +509,7 @@ def phase_tasks(ctx: Ctx, watcher):
                 continue
             break
         waiting_logged = False
+        absorb_late_answer(ctx)
         status = run_task(ctx, t)
         if status in DONE_STATES:
             st["passed_since_cp"] = st.get("passed_since_cp", 0) + 1
