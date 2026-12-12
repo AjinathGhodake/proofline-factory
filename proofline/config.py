@@ -77,6 +77,7 @@ DEFAULTS = {
         "floor": {                  # live scoreboard: POST {type: pipeline|heartbeat|stage_change|done} JSON events
             "url": None,            # e.g. http://SERVER:8787/v1/events ; empty = off
             "token_env": "FACTORY_TOKEN",
+            "token_file": None,     # or a 0600 file holding only the team token
             "interval_s": 60,
             "repo_url": None,       # defaults to the git remote, credentials stripped
             "deploy_url": None,

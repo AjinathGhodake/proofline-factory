@@ -119,7 +119,7 @@ def cmd_doctor(a):
         elif e.get("api_key_env") or e.get("api_key_file"):
             continue  # optional endpoint without a key: skipped, not a failure
         try:
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(url, headers={"User-Agent": "proofline-factory/1.0", **headers})
             kw = {"context": _ssl_ctx()} if url.startswith("https") else {}
             with urllib.request.urlopen(req, timeout=15, **kw) as resp:
                 data = json.loads(resp.read().decode())

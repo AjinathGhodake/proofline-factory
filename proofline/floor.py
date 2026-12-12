@@ -26,9 +26,23 @@ def _cfg(cfg: dict) -> dict:
     return (cfg.get("report") or {}).get("floor") or {}
 
 
+USER_AGENT = "proofline-factory/1.0"
+
+
+def _token(f: dict) -> str:
+    """The team token: env var token_env (default FACTORY_TOKEN), else token_file (a 0600 file), else token."""
+    t = os.environ.get(f.get("token_env") or "FACTORY_TOKEN")
+    if not t and f.get("token_file"):
+        try:
+            t = open(os.path.expanduser(f["token_file"]), encoding="utf-8").read()
+        except OSError:
+            t = ""
+    return (t or f.get("token") or "").strip()
+
+
 def enabled(cfg: dict) -> bool:
     f = _cfg(cfg)
-    return bool(f.get("url")) and bool(os.environ.get(f.get("token_env") or "FACTORY_TOKEN") or f.get("token"))
+    return bool(f.get("url")) and bool(_token(f))
 
 
 def post(cfg: dict, event: dict) -> int | None:
@@ -36,12 +50,13 @@ def post(cfg: dict, event: dict) -> int | None:
     try:
         f = _cfg(cfg)
         url = f.get("url")
-        token = os.environ.get(f.get("token_env") or "FACTORY_TOKEN") or f.get("token")
+        token = _token(f)
         if not url or not token:
             return None
         body = json.dumps(event, ensure_ascii=False).encode("utf-8")[:32000]
         req = urllib.request.Request(url, data=body, method="POST", headers={
-            "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+            "User-Agent": USER_AGENT})  # some fronts refuse Python's default agent with 403
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status
     except urllib.error.HTTPError as e:

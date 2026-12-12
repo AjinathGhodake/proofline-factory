@@ -384,6 +384,7 @@ class LLM:
             self._log(model=ref, tag=tag, ok=True, cached=True, latency=0, prompt_tokens=0, completion_tokens=0)
             return Reply(cached["text"], ref, 0.0, cached=True)
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json",
+                   "User-Agent": "proofline-factory/1.0",
                    **(ep.get("headers") or {})}
         api_key = endpoint_key(ep)
         if api_key:

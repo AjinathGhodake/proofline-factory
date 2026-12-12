@@ -6,6 +6,10 @@ live.json). Nothing here writes to the run or talks to a model, so the UI cannot
 from __future__ import annotations
 
 import json
+import os
+import re
+import signal
+import subprocess
 import threading
 import time
 from collections import deque
@@ -132,7 +136,7 @@ class Snapshotter:
         self.models: dict[str, dict] = {}
         self.by_worker: dict[str, dict] = {w[0]: {"tokens": 0, "calls": 0} for w in WORKERS}
         self.holds: dict[str, tuple[str, float]] = {}
-        self.human = {"questions": 0, "interventions": 0, "pending": False}
+        self.human = {"questions": 0, "interventions": 0, "pending": False, "question": []}
         for ref in sum(((self.cfg.get("models") or {}).get("roles") or {}).values(), []):
             self._model(ref)
 
@@ -177,6 +181,8 @@ class Snapshotter:
             if k == "human.question":
                 self.human["questions"] += 1
                 self.human["pending"] = True
+                q = d.get("questions") or []
+                self.human["question"] = [str(x)[:500] for x in (q if isinstance(q, list) else [q])][:12]
             elif k in ("human.answer", "human.no_answer"):
                 self.human["pending"] = False
             if k in ("human.intervention", "human.answer"):
@@ -279,10 +285,226 @@ class Snapshotter:
 
 
 PAGE = Path(__file__).parent / "web" / "index.html"
+HERE = Path(__file__).resolve().parent.parent
+REPO_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
+TIME_RE = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
+
+
+def set_yaml_values(text: str, values: dict) -> str:
+    """Rewrite only the given keys of a block-style YAML file in place; every other line, comment included, stays."""
+    lines = text.splitlines(keepends=True)
+    for path, value in values.items():
+        indent, depth, child, done = -1, 0, 0, False
+        for i, ln in enumerate(lines):
+            m = re.match(r"^(\s*)([A-Za-z_][\w-]*):(.*)$", ln.rstrip("\n"))
+            if not m or ln.lstrip().startswith("#"):
+                continue
+            ind = len(m.group(1))
+            if depth and ind <= indent:
+                break  # left the section without finding the key
+            if child is None:
+                child = ind  # the indent of this section's direct children
+            if ind == child and m.group(2) == path[depth]:
+                if depth == len(path) - 1:
+                    lines[i] = f"{m.group(1)}{path[-1]}: {json.dumps(value)}\n"
+                    done = True
+                    break
+                indent, depth, child = ind, depth + 1, None
+        if not done:
+            raise ValueError("key not found in config: " + ".".join(path))
+    return "".join(lines)
+
+
+class Control:
+    """The few actions a person may take: set the job up, start the factory, answer it, add a story."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        rd = Path(cfg["run"]["run_dir"])
+        self.pid_file = rd.parent / f"{rd.name}.ui-run.pid"
+        self.log_file = rd.parent / f"{rd.name}.ui-run.log"
+        self.proc = None
+        self.run_cmd = lambda fresh: [str(HERE / "run.sh"), cfg["_path"]] + (["--fresh"] if fresh else [])
+
+    # --- status ---
+    def _pid(self):
+        try:
+            pid, since = self.pid_file.read_text().split()
+            os.kill(int(pid), 0)
+            return int(pid), float(since)
+        except (OSError, ValueError):
+            return None, None
+
+    @staticmethod
+    def _is_run_sh(pid: int) -> bool:
+        try:
+            cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=3).stdout
+        except Exception:
+            return False
+        return "run.sh" in cmd
+
+    def is_running(self) -> bool:
+        """Ours (a live child), a run.sh in our pid file, or any run whose heartbeat is fresh (started from a terminal)."""
+        if self.proc is not None and self.proc.poll() is None:
+            return True
+        pid, _ = self._pid()
+        if pid and self._is_run_sh(pid):
+            return True
+        hb = read_json(Path(self.cfg["run"]["run_dir"]) / "heartbeat.json", {}) or {}
+        try:
+            if time.time() - float(hb.get("ts") or 0) < 120 and hb.get("pid"):
+                os.kill(int(hb["pid"]), 0)
+                return True
+        except (OSError, ValueError, TypeError):
+            pass
+        return False
+
+    def status(self) -> dict:
+        running = self.is_running()
+        _, since = self._pid()
+        r = self.cfg["run"]
+        brief = Path(r["brief"]) if r.get("brief") else None
+        try:
+            with open(self.log_file, "rb") as fh:
+                fh.seek(max(0, self.log_file.stat().st_size - 8192))
+                log = fh.read().decode("utf-8", "replace").splitlines()[-12:]
+        except OSError:
+            log = []
+        return {"running": running, "since": since if running else None, "log": log,
+                "setup": {"gh_repo": self.cfg["cr"].get("gh_repo"), "hard_stop": r.get("hard_stop"),
+                          "floor_url": (self.cfg.get("report") or {}).get("floor", {}).get("url"),
+                          "brief_chars": len(brief.read_text(errors="replace")) if brief and brief.exists() else 0,
+                          "brief_path": str(brief) if brief else None, "repo_path": r["repo"],
+                          "cloned": (Path(r["repo"]) / ".git").exists(),
+                          "floor_token_set": bool(self._token_file() and self._token_file().exists()
+                                                  and self._token_file().stat().st_size > 1)}}
+
+    # --- actions; each returns (http code, body) ---
+    def setup(self, b: dict):
+        for k in ("brief", "gh_repo", "hard_stop", "floor_url", "floor_token"):
+            if b.get(k) is not None and not isinstance(b[k], str):
+                return 400, {"error": f"{k} must be text"}
+        if b.get("hard_stop") and self.is_running():
+            return 409, {"error": "the freeze time is fixed once the run has started; stop the run to change it"}
+        if b.get("floor_token", "").strip() and not self._token_file():
+            return 400, {"error": "report.floor.token_file is not set in the config"}
+        vals = {}
+        if b.get("gh_repo"):
+            if not REPO_RE.match(b["gh_repo"]):
+                return 400, {"error": "repo must look like owner/name"}
+            vals[("cr", "gh_repo")] = b["gh_repo"]
+        if b.get("hard_stop"):
+            if not TIME_RE.match(b["hard_stop"]):
+                return 400, {"error": "freeze time must look like 15:45"}
+            vals[("run", "hard_stop")] = b["hard_stop"]
+        if b.get("floor_url"):
+            if not re.match(r"^https?://[^\s]+$", b["floor_url"]):
+                return 400, {"error": "scoreboard URL must start with http:// or https://"}
+            vals[("report", "floor", "url")] = b["floor_url"]
+        from . import config as config_mod
+        cpath = Path(self.cfg["_path"])
+        if vals:
+            new = set_yaml_values(cpath.read_text(), vals)
+            tmp = cpath.with_name(cpath.name + ".ui-tmp")
+            tmp.write_text(new)
+            try:
+                config_mod.load(tmp)  # never leave a config the factory cannot read
+            except Exception as e:
+                tmp.unlink(missing_ok=True)
+                return 400, {"error": f"config would not load: {e}"}
+            os.replace(tmp, cpath)
+        if b.get("floor_token", "").strip():  # only ever to its own 0600 file; never the config, a log or the page
+            tf = self._token_file()
+            tf.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(b["floor_token"].strip() + "\n")
+            os.chmod(tf, 0o600)
+        if b.get("brief", "").strip():
+            Path(self.cfg["run"]["brief"]).write_text(b["brief"].rstrip() + "\n", encoding="utf-8")
+        self.cfg = config_mod.load(cpath)
+        return 200, {"ok": True}
+
+    def _token_file(self):
+        f = ((self.cfg.get("report") or {}).get("floor") or {}).get("token_file")
+        return Path(os.path.expanduser(f)) if f else None
+
+    def clone(self, b: dict):
+        repo = self.cfg["cr"].get("gh_repo")
+        if not repo:
+            return 400, {"error": "save the repo (owner/name) first"}
+        dest = Path(self.cfg["run"]["repo"])
+        if (dest / ".git").exists():
+            return 200, {"ok": True, "output": "already cloned"}
+        if dest.exists():
+            return 409, {"error": f"{dest} exists but is not a clone; never cloning over it"}
+        try:
+            r = subprocess.run(["gh", "repo", "clone", repo, str(dest)], capture_output=True, text=True, timeout=300)
+        except Exception as e:
+            return 500, {"error": f"clone failed: {e}"}
+        out = (r.stdout + r.stderr)[-1500:]
+        return (200, {"ok": True, "output": out}) if r.returncode == 0 else (500, {"error": "clone failed", "output": out})
+
+    def start(self, b: dict):
+        with self.lock:
+            if self.is_running():
+                return 409, {"error": "the factory is already running"}
+            r = self.cfg["run"]
+            if not r.get("brief") or not Path(r["brief"]).exists() or not Path(r["brief"]).read_text().strip():
+                return 400, {"error": "paste the problem statement (brief) and save first"}
+            if not (Path(r["repo"]) / ".git").exists():
+                return 400, {"error": "clone the repo first"}
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            log = open(self.log_file, "ab")
+            self.proc = subprocess.Popen(self.run_cmd(bool(b.get("fresh"))), cwd=str(HERE), stdin=subprocess.DEVNULL,
+                                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            log.close()
+            self.pid_file.write_text(f"{self.proc.pid} {time.time()}")
+            return 200, {"ok": True, "running": True}
+
+    def answer(self, b: dict):
+        text = b.get("text") if isinstance(b.get("text"), str) else ""
+        text = text.strip()
+        if not text:
+            return 400, {"error": "type an answer"}
+        from .evidence import Evidence
+        from .orchestrator import answer_path
+        Path(self.cfg["run"]["run_dir"]).mkdir(parents=True, exist_ok=True)
+        Evidence(self.cfg["run"]["run_dir"], quiet=True).emit("human.answer", text=text[:2000], via="ui")
+        answer_path(self.cfg).write_text(text, encoding="utf-8")
+        return 200, {"ok": True}
+
+    def story(self, b: dict):
+        text = b.get("text") if isinstance(b.get("text"), str) else ""
+        text = text.strip()
+        if not text:
+            return 400, {"error": "type the story"}
+        if not self.is_running():  # the watcher treats files already there at start as old: it would be ignored
+            return 409, {"error": "start the factory first; a story added before the start is not picked up"}
+        inbox = Path(self.cfg["cr"]["inbox"])
+        inbox.mkdir(parents=True, exist_ok=True)
+        f = inbox / f"story-{time.time_ns()}.md"
+        tmp = inbox.parent / f".{f.name}.tmp"
+        tmp.write_text(text + "\n", encoding="utf-8")
+        os.replace(tmp, f)
+        from .evidence import Evidence  # a typed story is human input: count it, the scoreboard checks
+        Path(self.cfg["run"]["run_dir"]).mkdir(parents=True, exist_ok=True)
+        Evidence(self.cfg["run"]["run_dir"], quiet=True).emit(
+            "human.intervention", what=f"story added by a human: {text.splitlines()[0][:120]}", via="ui", file=f.name)
+        return 200, {"ok": True, "file": f.name}
+
+    def stop_for_tests(self):
+        if self.proc and self.proc.poll() is None:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            self.proc.wait(5)
 
 
 def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 8790) -> ThreadingHTTPServer:
     snap = Snapshotter(cfg)
+    control = Control(cfg) if cfg.get("_path") else None
+    actions = {"/api/setup": "setup", "/api/clone": "clone", "/api/start": "start", "/api/answer": "answer",
+               "/api/story": "story"}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -296,24 +518,57 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 8790) -> Threadi
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self):  # only two routes; nothing else from disk is ever served
+        def _json(self, code: int, obj):
+            self._send(code, "application/json", json.dumps(obj).encode())
+
+        def _local(self) -> bool:
+            p = self.server.server_port
+            return self.headers.get("Host") in (f"127.0.0.1:{p}", f"localhost:{p}")
+
+        def do_GET(self):  # only these routes; nothing else from disk is ever served
             path = self.path.split("?", 1)[0]
+            if not self._local():  # a page on another host name (DNS rebinding) reads nothing
+                return self._send(403, "text/plain", b"forbidden")
             try:
                 if path in ("/", "/index.html"):
                     self._send(200, "text/html; charset=utf-8", PAGE.read_bytes())
                 elif path == "/api/snapshot":
-                    self._send(200, "application/json", json.dumps(snap.build()).encode())
+                    s = snap.build()
+                    s["control"] = control.status() if control else None
+                    self._json(200, s)
                 else:
                     self._send(404, "text/plain", b"not found")
             except Exception as e:  # a broken snapshot must not kill the server
                 self._send(500, "text/plain", f"snapshot error: {type(e).__name__}".encode())
 
-    return ThreadingHTTPServer((host, port), Handler)
+        def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            # Only the page itself may act: the address must be this machine and the page's own header present.
+            # A web page elsewhere cannot set the header without a preflight we never answer.
+            if not self._local() or self.headers.get("X-Proofline") != "1":
+                return self._json(403, {"error": "forbidden"})
+            if path not in actions or control is None:
+                return self._json(404, {"error": "not found"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 300_000:
+                    return self._json(413, {"error": "too large"})
+                body = json.loads(self.rfile.read(n) or b"{}")
+                if not isinstance(body, dict):
+                    return self._json(400, {"error": "bad request"})
+                code, res = getattr(control, actions[path])(body)
+            except Exception as e:
+                code, res = 500, {"error": f"{type(e).__name__}: {e}"[:300]}
+            self._json(code, res)
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.control = control
+    return srv
 
 
 def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8790):
     srv = make_server(cfg, host, port)
-    print(f"Proofline factory floor: http://{host}:{srv.server_port}  (read-only; Ctrl-C to stop)", flush=True)
+    print(f"Proofline factory floor: http://{host}:{srv.server_port}  (Ctrl-C stops the UI, not the factory)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

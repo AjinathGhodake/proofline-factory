@@ -52,6 +52,25 @@ td{padding:5px 6px;border-bottom:1px solid #ffffff10;vertical-align:top;overflow
 #feed .t{color:var(--dim)}
 #feed li.bad{color:#ffb3b3}#feed li.good{color:#b8f5d0}
 .foot{color:var(--dim);font-size:13px}
+#control{background:#181a1f;border-bottom:1px solid var(--line)}
+#control summary{cursor:pointer;font-weight:700;color:var(--yellow);font-size:16px;list-style:none;display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-height:44px}
+#control summary::-webkit-details-marker{display:none}
+.cgrid{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;margin-top:10px}
+@media(max-width:900px){.cgrid{grid-template-columns:minmax(0,1fr)}}
+label{display:block;font-size:13px;color:var(--dim);margin:8px 0 4px}
+input,textarea{width:100%;font-family:inherit;font-size:16px;line-height:1.4;color:var(--ink);background:#0f1114;border:1px solid var(--line);border-radius:8px;padding:9px 10px}
+textarea{min-height:150px;resize:vertical}
+input:focus,textarea:focus,button:focus-visible{outline:2px solid var(--yellow);outline-offset:1px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.row>div{flex:1 1 160px}
+button{min-height:44px;padding:0 16px;border-radius:8px;border:0;font-family:inherit;font-weight:600;font-size:15px;background:var(--steel2);color:var(--ink);cursor:pointer}
+button.go{background:var(--yellow);color:#111;font-size:17px;padding:0 22px}
+button:disabled{opacity:.45;cursor:not-allowed}
+.msg{font-size:14px;min-height:1.3em}.msg.err{color:#ff9a9a}.msg.ok{color:#9ff0c0}
+.ask{background:#3a2a08;border:2px solid var(--amber);border-radius:10px;padding:10px 12px;margin-bottom:12px}
+.ask ul{margin:6px 0;padding-left:20px}
+#runlog{background:#0b0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Menlo,monospace;color:#b9bec7;max-height:160px;overflow:auto;white-space:pre-wrap;margin:8px 0 0}
+.chk{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:14px}.chk input{width:auto;min-height:20px}
 @keyframes type{0%,100%{transform:translateY(0)}50%{transform:translateY(3px)}}
 @keyframes belt{to{stroke-dashoffset:-40}}
 @keyframes blink{50%{opacity:.35}}
@@ -81,6 +100,41 @@ td{padding:5px 6px;border-bottom:1px solid #ffffff10;vertical-align:top;overflow
   </div>
 </header>
 
+<details id="control" class="band" open>
+  <summary>Control room <span class="pill"><span id="c-lamp" class="lamp"></span><span id="c-state">factory stopped</span></span></summary>
+  <div class="cgrid">
+    <div>
+      <div id="ask" class="ask" hidden>
+        <b>The factory is asking you to confirm its assumptions</b>
+        <ul id="ask-q"></ul>
+        <textarea id="ask-a" style="min-height:80px" placeholder="Your answer (logged as a human intervention)"></textarea>
+        <div class="row"><button id="b-answer">Send answer</button><span id="m-answer" class="msg"></span></div>
+      </div>
+      <label for="f-brief">Problem statement: paste it exactly as given</label>
+      <textarea id="f-brief" placeholder="Paste the problem statement here"></textarea>
+      <div class="row">
+        <div><label for="f-repo">Repository (owner/name)</label><input id="f-repo" placeholder="org/repo" autocomplete="off"></div>
+        <div><label for="f-stop">Code freeze time</label><input id="f-stop" type="time"></div>
+      </div>
+      <label for="f-floor">Factory Floor scoreboard URL</label>
+      <input id="f-floor" placeholder="http://SERVER:8787/v1/events" autocomplete="off">
+      <label for="f-token">Scoreboard team token <span id="t-state"></span></label>
+      <input id="f-token" type="password" placeholder="ft_… (saved to a private file, never shown again)" autocomplete="off">
+      <div class="row"><button id="b-save">Save setup</button><button id="b-clone">Clone repo</button><span id="m-setup" class="msg"></span></div>
+    </div>
+    <div>
+      <div class="row" style="margin-top:0"><button id="b-start" class="go">▶ Start factory</button>
+        <label class="chk" for="f-fresh"><input id="f-fresh" type="checkbox"> start fresh (move an old run aside)</label></div>
+      <div id="m-start" class="msg"></div>
+      <div id="c-checks" class="foot"></div>
+      <pre id="runlog">no run started from here yet</pre>
+      <label for="f-story">Add a story by hand (fallback if it doesn't arrive as a GitHub issue)</label>
+      <textarea id="f-story" style="min-height:70px" placeholder="As a … I want … so that …"></textarea>
+      <div class="row"><button id="b-story">Add story</button><span id="m-story" class="msg"></span></div>
+    </div>
+  </div>
+</details>
+
 <div id="floorwrap"><svg id="floor" viewBox="0 0 1200 500" role="img" aria-label="Factory floor with workers at their stations"></svg></div>
 
 <main class="band">
@@ -95,7 +149,7 @@ td{padding:5px 6px;border-bottom:1px solid #ffffff10;vertical-align:top;overflow
     <div class="panel scroll"><table><thead><tr><th>Model</th><th>State</th><th>Calls</th><th>Tokens</th><th>Speed</th></tr></thead><tbody id="models"></tbody></table></div>
     <h2>Floor log</h2>
     <div class="panel"><ul id="feed"></ul></div>
-    <p class="foot">Read-only view of the run directory, refreshed every second. Checkpoint: <span id="green" class="num">none yet</span> · restarts <span id="restarts" class="num">0</span> · heartbeat <span id="hb" class="num">-</span></p>
+    <p class="foot">Live view of the run directory, refreshed every second; the control room above is the only thing that acts. Checkpoint: <span id="green" class="num">none yet</span> · restarts <span id="restarts" class="num">0</span> · heartbeat <span id="hb" class="num">-</span></p>
   </section>
 </main>
 
@@ -285,11 +339,58 @@ function render(s) {
   }));
 }
 
+// ---------- control room ----------
+let filled = false, lastCtl = null;
+async function act(path, body, msgId, btn) {
+  const m = $(msgId); m.className = 'msg'; m.textContent = 'working…'; if (btn) btn.disabled = true;
+  try {
+    const r = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Proofline': '1'}, body: JSON.stringify(body || {})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    m.className = 'msg ok'; m.textContent = j.output ? 'done: ' + j.output.slice(-200) : 'done';
+    return true;
+  } catch (e) { m.className = 'msg err'; m.textContent = e.message; return false; }
+  finally { if (btn) btn.disabled = false; }
+}
+$('b-save').onclick = () => act('/api/setup', {brief: $('f-brief').value, gh_repo: $('f-repo').value.trim(), hard_stop: $('f-stop').value, floor_url: $('f-floor').value.trim(), floor_token: $('f-token').value}, 'm-setup', $('b-save')).then(ok => { if (ok) $('f-token').value = ''; });
+$('b-clone').onclick = async () => { if (await act('/api/setup', {gh_repo: $('f-repo').value.trim()}, 'm-setup')) act('/api/clone', {}, 'm-setup', $('b-clone')); };
+$('b-start').onclick = () => act('/api/start', {fresh: $('f-fresh').checked}, 'm-start', $('b-start'));
+$('b-answer').onclick = async () => { if (await act('/api/answer', {text: $('ask-a').value}, 'm-answer', $('b-answer'))) $('ask-a').value = ''; };
+$('b-story').onclick = async () => { if (await act('/api/story', {text: $('f-story').value}, 'm-story', $('b-story'))) $('f-story').value = ''; };
+function twelve(hm) {
+  const m = /^(\d{1,2}):(\d\d)$/.exec(hm || ''); if (!m) return '-';
+  const h = +m[1]; return `${h % 12 || 12}:${m[2]} ${h < 12 ? 'AM' : 'PM'}`;
+}
+function renderControl(c, human) {
+  if (!c) { $('control').hidden = true; return; }
+  const su = c.setup;
+  if (!filled) {  // fill the form once; never overwrite what the person is typing
+    $('f-repo').value = su.gh_repo || ''; $('f-stop').value = /^\d{1,2}:\d\d$/.test(su.hard_stop || '') ? su.hard_stop.padStart(5, '0') : '';
+    $('f-floor').value = su.floor_url || ''; filled = true;
+    if (su.brief_chars) $('f-brief').placeholder = `Saved: ${su.brief_chars} characters in ${su.brief_path}. Paste here only to replace it.`;
+  }
+  $('c-lamp').className = 'lamp ' + (c.running ? 'ok' : '');
+  $('c-state').textContent = c.running ? 'factory running since ' + clock(c.since) : 'factory stopped';
+  $('b-start').disabled = c.running;
+  $('f-stop').disabled = c.running; $('b-story').disabled = !c.running;
+  $('b-story').title = c.running ? '' : 'Start the factory first';
+  $('b-start').textContent = c.running ? '● Running' : (lastCtl && lastCtl.since ? '▶ Restart factory' : '▶ Start factory');
+  if (c.running) lastCtl = c;
+  $('b-clone').textContent = su.cloned ? 'Cloned ✓' : 'Clone repo';
+  $('t-state').textContent = su.floor_token_set ? '(saved ✓)' : '(not saved)';
+  $('c-checks').textContent = `Brief: ${su.brief_chars ? su.brief_chars + ' characters saved' : 'not saved yet'} · Repo: ${su.cloned ? 'cloned' : 'not cloned'} · Stories from: ${su.gh_repo || 'not set'} · Freeze: ${twelve(su.hard_stop)}`;
+  if (c.log.length) $('runlog').textContent = c.log.join('\n');
+  $('ask').hidden = !human.pending;
+  if (human.pending) $('ask-q').replaceChildren(...(human.question || []).map(q => el('li', {}, q)));
+}
+
 async function poll() {
   try {
     const r = await fetch('/api/snapshot', {cache: 'no-store'});
     if (!r.ok) throw new Error(r.status);
-    render(await r.json());
+    const snap = await r.json();
+    render(snap);
+    renderControl(snap.control, snap.human);
     $('conn').className = 'lamp ok';
   } catch (e) {
     $('conn').className = 'lamp bad';

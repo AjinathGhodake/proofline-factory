@@ -16,7 +16,7 @@ def board(status=202):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            got.append({"auth": self.headers.get("Authorization"), **body})
+            got.append({"auth": self.headers.get("Authorization"), "ua": self.headers.get("User-Agent"), **body})
             self.send_response(status)
             self.end_headers()
 
@@ -93,3 +93,24 @@ def test_repo_url_strips_credentials(tmp_path):
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(["git", "remote", "add", "origin", "https://user:tok@github.com/o/r.git"], cwd=tmp_path, check=True)
     assert floor._repo_url({"run": {"repo": str(tmp_path), "remote": "origin"}, "report": {}}) == "https://github.com/o/r"
+
+
+def test_token_from_file(tmp_path, monkeypatch):
+    from proofline import floor as fl
+    monkeypatch.delenv("FACTORY_TOKEN", raising=False)
+    tf = tmp_path / "t"
+    tf.write_text("team_abc\n")
+    cfg = {"report": {"floor": {"url": "http://127.0.0.1:1", "token_file": str(tf)}}}
+    assert fl.enabled(cfg) and fl._token(cfg["report"]["floor"]) == "team_abc"
+    cfg["report"]["floor"]["token_file"] = str(tmp_path / "missing")
+    assert not fl.enabled(cfg)
+
+
+def test_reports_use_own_user_agent(tmp_path, monkeypatch):
+    from proofline import floor as fl
+    srv, got = board()
+    monkeypatch.setenv("FACTORY_TOKEN", "t")
+    cfg = {"report": {"floor": {"url": f"http://127.0.0.1:{srv.server_port}/v1/events"}}}
+    assert fl.post(cfg, {"type": "pipeline", "stages": ["a"]}) == 202
+    assert got[0]["ua"] == fl.USER_AGENT and not got[0]["ua"].startswith("Python-urllib")
+    srv.shutdown()
