@@ -371,3 +371,37 @@ def test_suite_broken_detects_a_runner_that_runs_nothing():
     assert suite_broken({"code": 1, "passed": 11, "failed": 1, "output": "x"}) is None
     assert suite_broken({"code": 0, "passed": 0, "output": ""}) is None
     assert suite_broken({"code": 124, "timed_out": True, "output": ""}) is None
+
+
+def test_blocked_tasks_get_one_retry_when_time_is_left():
+    import time as _t
+    from types import SimpleNamespace
+    from proofline.orchestrator import requeue_blocked
+    ev = []
+    st = {"tasks": [{"id": "T01", "status": "blocked", "notes": ["failed after 3 attempts; Dialect needs to be supplied"]},
+                    {"id": "T02", "status": "passed"},
+                    {"id": "T03", "status": "blocked", "retries": 1, "notes": ["x"]}]}
+    left = {"s": 3600}
+    ctx = SimpleNamespace(state=st, cfg={"tasks": {"retry_blocked": 1, "max_minutes": 12}}, save=lambda: None,
+                          stop_new_at=lambda: _t.time() + left["s"], ev=SimpleNamespace(emit=lambda k, **d: ev.append(k)))
+    assert requeue_blocked(ctx) is True
+    t1 = st["tasks"][0]
+    assert t1["status"] == "pending" and t1["retries"] == 1 and "Dialect" in t1["retry_context"]
+    assert st["tasks"][2]["status"] == "blocked" and ev == ["task.retry"]  # T03 already used its retry
+    t1["status"] = "blocked"
+    assert requeue_blocked(ctx) is False  # one retry each
+    st["tasks"][0]["retries"] = 0
+    left["s"] = 120  # too little time left before stop-new-tasks
+    assert requeue_blocked(ctx) is False
+
+
+def test_phantom_imports(tmp_path):
+    from proofline.worker import phantom_imports
+    (tmp_path / "backend" / "controllers").mkdir(parents=True)
+    (tmp_path / "backend" / "index.js").write_text("")
+    (tmp_path / "backend" / "controllers" / "articles.js").write_text("")
+    tf = ["backend/controllers/articles.test.js"]
+    out = "Error: Cannot find module '../app'\nError: Cannot find module './articles'\nError: Cannot find module '../index'"
+    assert phantom_imports(tmp_path, out, tf, []) == ["../app"]
+    assert phantom_imports(tmp_path, "Cannot find module '../app'", tf, ["backend/app.js"]) == []  # planned
+    assert phantom_imports(tmp_path, "Cannot find module 'supertest'", tf, []) == []  # a package, not a local file

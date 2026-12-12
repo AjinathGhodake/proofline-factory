@@ -278,6 +278,26 @@ def ask_human(ctx: Ctx):
     ctx.ev.emit("human.no_answer", decision="kept the assumptions above, on purpose")
 
 
+def requeue_blocked(ctx) -> bool:
+    """The queue is empty and there is time left: give each blocked task one more try. The retry starts from the
+    current main (which may now have packages, fixes or answers it lacked) and is told why the last try failed."""
+    st = ctx.state
+    limit = int(ctx.cfg["tasks"].get("retry_blocked", 1))
+    need = float(ctx.cfg["tasks"].get("max_minutes", 12)) * 60 * 0.5
+    if limit <= 0 or ctx.stop_new_at() - time.time() < need:
+        return False
+    again = [t for t in st["tasks"] if t["status"] == "blocked" and t.get("retries", 0) < limit]
+    for t in again:
+        why = " | ".join((t.get("notes") or [])[-2:])[:900]
+        t.update(status="pending", retries=t.get("retries", 0) + 1, not_before=0,
+                 retry_context=f"This task was tried before and did not pass. What went wrong last time: {why}. "
+                               "Do not repeat that approach; read the current code again, it may have changed.")
+        ctx.ev.emit("task.retry", task=t["id"], retry=t["retries"], why=why[:300])
+    if again:
+        ctx.save()
+    return bool(again)
+
+
 def absorb_late_answer(ctx) -> bool:
     """An answer sent after the question's wait ran out still counts: it is applied from the next task on."""
     st = ctx.state
@@ -497,6 +517,8 @@ def phase_tasks(ctx: Ctx, watcher):
         t = next((x for x in pending if x.get("not_before", 0) <= time.time()), None)
         if t is None and pending:  # only requeued tasks left: wait for their retry time
             time.sleep(5)
+            continue
+        if t is None and requeue_blocked(ctx):
             continue
         if t is None:
             checkpoint(ctx)

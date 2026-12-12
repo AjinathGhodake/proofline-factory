@@ -229,6 +229,35 @@ def env_hint(output: str) -> str:
             "mocks) and do the same in the new test or its setup; do not change application logic to work around it.\n")
 
 
+_LOCAL_MISSING = re.compile(r"(?:Cannot find module|Failed to resolve import|Failed to load url) ['\"]?(\.{1,2}/[^'\"\s)]+)")
+
+
+def phantom_imports(root, output: str, test_files: list[str], planned: list[str]) -> list[str]:
+    """Relative imports a test failed on that exist nowhere and are not planned by the task."""
+    root = Path(root)
+    plan = {str(Path(p).with_suffix("")) for p in planned} | {str(Path(p)) for p in planned}
+    out = []
+    for spec in dict.fromkeys(_LOCAL_MISSING.findall(output or "")):
+        hits = []
+        for tf in test_files:
+            target = (root / tf).parent / spec
+            try:
+                rel = str(target.resolve().relative_to(root.resolve()))
+            except (ValueError, OSError):
+                continue
+            hits.append(rel)
+        if not hits:
+            continue
+        def exists(rel):
+            base = root / rel
+            return (base.exists() or any(base.with_name(base.name + ext).exists() for ext in
+                                         (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"))
+                    or any((base / f"index{ext}").exists() for ext in (".ts", ".tsx", ".js", ".jsx")))
+        if not any(exists(h) or h in plan or str(Path(h).with_suffix("")) in plan for h in hits):
+            out.append(spec)
+    return out
+
+
 def write_test(ctx, t: dict, sel: list[str], kws, deadline: float, base: str):
     """Returns (test_files, snapshot, result, verdict) or None. verdict: 'red' | 'already'."""
     if not ctx.tc.get("test"):
@@ -275,6 +304,14 @@ def write_test(ctx, t: dict, sel: list[str], kws, deadline: float, base: str):
         snapshot = {p: (Path(ctx.root) / p).read_text(encoding="utf-8", errors="replace") for p in applied}
         r = gates.run_tests(ctx, applied)
         green = _green(r, ctx.state["baseline"].get("failing", []))
+        bad = phantom_imports(ctx.root, r.get("output", ""), applied, t.get("new_files") or [])
+        if bad and not green and i == 0:  # red for the wrong reason: no code change could ever make it pass
+            ctx.ev.emit("task.test_bad_import", task=t["id"], imports=bad)
+            feedback = ("\nPREVIOUS ATTEMPT FAILED: the test imports " + ", ".join(bad) + ", which does not exist and "
+                        "is not one of the files this task creates. Import from the REAL modules shown in SOURCES "
+                        "(check the exact relative path and export names), or from the planned new files.\n")
+            ctx.git.reset_to(base)
+            continue
         ctx.ev.emit("task.test_written", task=t["id"], files=applied, result=gates.summarize(r), green=green)
         return applied, snapshot, r, ("already" if green else "red")
     ctx.git.reset_to(base)
@@ -445,6 +482,8 @@ def _run(ctx, t, base, kws, deadline) -> str:
                           " (you may edit or delete those tests). Leave no dead code.")
         mode_hint += agent_rules(ctx, list(sel) + list(t["new_files"]),
                                  " ".join(str(v) for v in t.values() if isinstance(v, (str, list))))
+        if t.get("retry_context"):
+            mode_hint += "\nRETRY: " + t["retry_context"] + "\n"
         if ctx.state.get("answers"):
             mode_hint += "\nCLARIFICATIONS FROM THE HUMAN:\n" + "\n".join(f"- {a}" for a in ctx.state["answers"]) + "\n"
         req = _reqs_for(ctx, t)[0]
