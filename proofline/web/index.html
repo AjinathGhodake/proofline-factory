@@ -78,7 +78,14 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .ask{background:#3a2a08;border:2px solid var(--amber);border-radius:10px;padding:10px 12px;margin-bottom:12px}
 .ask ul{margin:6px 0;padding-left:20px}
 #tdlg{background:var(--steel);color:var(--ink);border:2px solid var(--yellow);border-radius:12px;padding:0;width:min(720px,94vw);max-height:86vh}
-#tdlg::backdrop{background:#000a}
+#tdlg::backdrop,#rdlg::backdrop{background:#000a}
+#rdlg{background:var(--steel);color:var(--ink);border:2px solid #8fc7ff;border-radius:12px;padding:0;width:min(640px,94vw);max-height:86vh}
+#rdlg .hd{display:flex;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+#rdlg .hd h3{margin:0;font-size:18px;flex:1}
+#rdlg .bd{padding:12px 16px;overflow:auto;max-height:calc(86vh - 60px)}
+#rdlg .txt{white-space:pre-wrap;font-size:15px;line-height:1.5}
+#rdlg ul{list-style:none;padding:0;margin:6px 0}#rdlg li{display:flex;gap:8px;align-items:center;padding:6px 8px;border-radius:8px;cursor:pointer}#rdlg li:hover{background:#ffffff10}
+#reqs .req{cursor:pointer}
 #tdlg .hd{display:flex;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
 #tdlg .hd h3{margin:0;font-size:18px;flex:1}
 #tdlg .bd{padding:12px 16px;overflow:auto;max-height:calc(86vh - 60px)}
@@ -195,6 +202,11 @@ button:disabled{opacity:.45;cursor:not-allowed}
   <details id="rq-brief-box" style="margin:8px 0"><summary class="foot">Problem statement as given</summary><pre id="rq-brief"></pre></details>
   <div id="rq-list"></div>
 </details>
+
+<dialog id="rdlg" aria-labelledby="rd-title">
+  <div class="hd"><h3 id="rd-title"></h3><button type="button" id="rd-close" aria-label="Close">✕</button></div>
+  <div class="bd" id="rd-body"></div>
+</dialog>
 
 <dialog id="tdlg" aria-labelledby="td-title">
   <div class="hd"><h3 id="td-title"></h3><span id="td-status"></span><button type="button" id="td-retry" hidden>⟲ Retry this task</button><button type="button" id="td-close" aria-label="Close">✕</button></div>
@@ -458,12 +470,28 @@ function reqLinks(ids) {
   const out = []; (ids || []).forEach((r, i) => { if (i) out.push(document.createTextNode(', ')); const a = el('button', {type: 'button', class: 'rlink', title: 'show requirement ' + r}, r); a.addEventListener('click', e => { e.stopPropagation(); showReq(r); }); out.push(a); });
   return out;
 }
+let reqMap = {};
 function showReq(r) {
   if ($('tdlg').open) $('tdlg').close();
-  $('reqs').open = true;
+  const x = reqMap[r];
+  $('rd-title').textContent = r + (x ? '' : ' (not in the current requirements)');
+  const body = [el('div', {class: 'txt'}, x ? x.text : 'The latest requirements version does not contain this id.')];
+  const cover = lastTasks.filter(t => (t.req_ids || []).includes(r));
+  body.push(el('h4', {style: 'margin:14px 0 4px;color:var(--yellow)'}, cover.length ? `Covered by ${cover.length} task${cover.length > 1 ? 's' : ''}` : 'No task covers it yet'));
+  const ul = el('ul');
+  cover.forEach(t => { const li = el('li', {tabindex: '0', title: 'open ' + t.id}); li.append(el('b', {}, t.id), el('span', {class: 'tag ' + t.status}, t.status), el('span', {}, t.title));
+    const go = () => { $('rdlg').close(); openTask(t.id); }; li.addEventListener('click', go); li.addEventListener('keydown', e => { if (e.key === 'Enter') go(); }); ul.append(li); });
+  if (cover.length) body.push(ul);
+  $('rd-body').replaceChildren(...body);
+  if (!$('rdlg').open) $('rdlg').showModal();
+  highlightReq(r);
+}
+$('rd-close').addEventListener('click', () => $('rdlg').close());
+$('rdlg').addEventListener('click', e => { if (e.target === $('rdlg')) $('rdlg').close(); });
+function highlightReq(r) {
   const n = document.getElementById('req-' + r); if (!n) return;
   document.querySelectorAll('#reqs .req.hl').forEach(x => x.classList.remove('hl'));
-  n.classList.add('hl'); n.scrollIntoView({behavior: 'smooth', block: 'center'});
+  n.classList.add('hl');
 }
 let reqKey = '';
 async function loadReqs() {
@@ -472,7 +500,9 @@ async function loadReqs() {
     const d = await r.json(); const key = JSON.stringify(d); if (key === reqKey) return; reqKey = key;
     $('rq-state').textContent = d.version ? `version ${d.version}, ${d.sections.length} requirements` : 'not written yet: the Spec Writer creates it first';
     $('rq-brief').textContent = d.brief || '';
-    const items = d.sections.length ? d.sections.map(x => { const dv = el('div', {class: 'req', id: 'req-' + x.id}); dv.append(el('b', {}, x.id), document.createTextNode(x.text)); return dv; })
+    reqMap = Object.fromEntries(d.sections.map(x => [x.id, x]));
+    const items = d.sections.length ? d.sections.map(x => { const dv = el('div', {class: 'req', id: 'req-' + x.id}); dv.append(el('b', {}, x.id), document.createTextNode(x.text)); dv.tabIndex = 0; dv.title = 'click for the tasks behind it';
+      dv.addEventListener('click', () => showReq(x.id)); dv.addEventListener('keydown', e => { if (e.key === 'Enter') showReq(x.id); }); return dv; })
       : (d.text ? [el('pre', {}, d.text)] : []);
     $('rq-list').replaceChildren(...items);
   } catch (e) {}
