@@ -420,3 +420,16 @@ def test_test_file_name_is_always_a_test_file(tmp_path):
     assert got == "backend/controllers/articles.t02.test.js" and is_test_path(got)
     t["test_file"] = "backend/controllers/users.test.js"  # an existing test: a sibling, never appended to
     assert guess_test_file(ctx, t, []) == "backend/controllers/users.t02.test.js"
+
+
+def test_require_vitest_removed_when_globals_on(tmp_path):
+    from proofline.worker import normalize_test_imports
+    (tmp_path / "vitest.config.js").write_text("export default { test: { globals: true } }")
+    t = tmp_path / "backend" / "tests" / "a.test.js"
+    t.parent.mkdir(parents=True)
+    t.write_text("const { describe, it, expect } = require('vitest');\nconst x = require('../x');\ndescribe('a', () => {});\n")
+    assert normalize_test_imports(tmp_path, ["backend/tests/a.test.js"]) == ["backend/tests/a.test.js"]
+    assert t.read_text() == "const x = require('../x');\ndescribe('a', () => {});\n"
+    (tmp_path / "vitest.config.js").write_text("export default { test: {} }")
+    t.write_text("const { it } = require('vitest');\n")
+    assert normalize_test_imports(tmp_path, ["backend/tests/a.test.js"]) == []  # no globals: left alone

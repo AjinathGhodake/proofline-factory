@@ -261,6 +261,41 @@ def phantom_imports(root, output: str, test_files: list[str], planned: list[str]
     return out
 
 
+_REQ_VITEST = re.compile(r"^[ \t]*(?:const|let|var)\s*\{[^}]*\}\s*=\s*require\(\s*['\"]vitest['\"]\s*\)\s*;?[ \t]*\n?", re.M)
+
+
+def vitest_globals(root) -> bool:
+    for name in ("vitest.config.ts", "vitest.config.js", "vitest.config.mjs", "vite.config.ts", "vite.config.js"):
+        for f in [Path(root) / name] + list(Path(root).glob(f"*/*/{name}")) + list(Path(root).glob(f"*/{name}")):
+            try:
+                if re.search(r"globals\s*:\s*true", f.read_text(encoding="utf-8", errors="replace")):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def normalize_test_imports(root, files: list[str]) -> list[str]:
+    """Models keep writing `const { describe, it, expect } = require('vitest')`, which Vitest refuses to load.
+    With Vitest globals on, that line is simply unnecessary: remove it (a fixed rewrite, nothing else changes)."""
+    changed = []
+    globals_on = None
+    for f in files:
+        p = Path(root) / f
+        try:
+            src = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if not _REQ_VITEST.search(src):
+            continue
+        if globals_on is None:
+            globals_on = vitest_globals(root)
+        if globals_on:
+            p.write_text(_REQ_VITEST.sub("", src), encoding="utf-8")
+            changed.append(f)
+    return changed
+
+
 def write_test(ctx, t: dict, sel: list[str], kws, deadline: float, base: str):
     """Returns (test_files, snapshot, result, verdict) or None. verdict: 'red' | 'already'."""
     if not ctx.tc.get("test"):
@@ -299,6 +334,10 @@ def write_test(ctx, t: dict, sel: list[str], kws, deadline: float, base: str):
             continue
         ctx.llm.note_outcome(True)
         t["tests_created"] = [p for p in applied if p not in existed]
+        fixed = normalize_test_imports(ctx.root, applied)
+        if fixed:
+            ctx.ev.emit("task.test_normalized", task=t["id"], files=fixed,
+                        note="removed require('vitest'): the repo runs Vitest with globals")
         syn = gates.syntax_errors(ctx, applied)
         if syn:
             feedback = "\nPREVIOUS ATTEMPT FAILED: the test has syntax errors:\n" + "\n".join(syn) + "\n"
@@ -406,6 +445,7 @@ def review_test(ctx, t, req, snapshot: dict, r: dict, base: str, deadline):
                                 default_path=paths[0] if len(paths) == 1 else None)
     if not applied:
         return reject("; ".join(errs)[:200] or "edits did not apply")
+    normalize_test_imports(ctx.root, applied)
     new = {p: (Path(ctx.root) / p).read_text(encoding="utf-8", errors="replace") for p in paths}
     for p in paths:
         old_n, new_n = len(TEST_CASE.findall(snapshot[p])), len(TEST_CASE.findall(new[p]))
@@ -567,8 +607,9 @@ def _run(ctx, t, base, kws, deadline) -> str:
                             result=gates.summarize(r))
                 failing_now = sorted(r.get("failing") or [])
                 partial = r.get("parsed") and r.get("passed", 0) > 0 and (r.get("failed", 0) + r.get("errors", 0)) > 0
+                unloadable = (int(r.get("passed") or 0) + int(r.get("failed") or 0)) == 0 and not r.get("timed_out")
                 if (snapshot and not t.get("test_revised") and attempt < max_attempts and ctx.cfg["tasks"].get("review_tests", True)
-                        and (partial or (failing_now and failing_now == last_failing))):
+                        and (partial or unloadable or (failing_now and failing_now == last_failing))):
                     prev_diff = trim_output(ctx.git.diff(base, 3), 3000)
                     try:
                         rv = review_test(ctx, t, req, snapshot, r, base, deadline)
