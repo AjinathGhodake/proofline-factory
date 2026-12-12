@@ -145,7 +145,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
     <div>
       <div class="row" style="margin-top:0"><button id="b-start" class="go">▶ Start factory</button>
         <label class="chk" for="f-fresh"><input id="f-fresh" type="checkbox"> start fresh (move an old run aside)</label></div>
-      <div class="row"><button id="b-stop" type="button">■ Stop factory</button><button id="b-restart" type="button">↻ Restart fresh</button></div>
+      <div class="row"><button id="b-stop" type="button">■ Stop factory</button><button id="b-restart" type="button">↻ Restart fresh</button><button id="b-retry" type="button">⟲ Retry failed tasks</button></div>
       <div id="m-start" class="msg"></div>
       <div id="c-checks" class="foot"></div>
       <pre id="runlog">no run started from here yet</pre>
@@ -542,6 +542,7 @@ function twoStep(btn, label, armed, path) {
 }
 twoStep($('b-stop'), '■ Stop factory', 'Really stop? Click again', '/api/stop');
 twoStep($('b-restart'), '↻ Restart fresh', 'Really restart fresh? Click again', '/api/restart');
+twoStep($('b-retry'), '⟲ Retry failed tasks', 'Retry them and carry on? Click again', '/api/retry');
 $('b-answer').onclick = async () => { if (await act('/api/answer', {text: $('ask-a').value}, 'm-answer', $('b-answer'))) { $('ask-a').value = ''; clearDrafts(['ask-a']); } };
 $('b-story').onclick = async () => { if (await act('/api/story', {text: $('f-story').value}, 'm-story', $('b-story'))) { $('f-story').value = ''; clearDrafts(['f-story']); } };
 function twelve(hm) {
@@ -562,6 +563,12 @@ function renderControl(c, human) {
   $('b-start').disabled = c.running || c.stopping;
   if (!$('b-stop').classList.contains('danger')) $('b-stop').disabled = !c.running || c.stopping;
   $('b-restart').disabled = !!c.stopping;
+  const failed = lastTasks.filter(t => ['blocked', 'failed', 'reverted'].includes(t.status)).map(t => t.id);
+  if (!$('b-retry').classList.contains('danger')) {
+    $('b-retry').disabled = !!c.stopping || !failed.length;
+    $('b-retry').textContent = failed.length ? `⟲ Retry failed tasks (${failed.join(', ')})` : '⟲ Retry failed tasks';
+  }
+  $('b-retry').title = 'keeps passed work, gives the failed tasks new tries and carries on from where the run stopped';
   $('f-stop').disabled = c.running; $('b-story').disabled = !c.running;
   $('b-story').title = c.running ? '' : 'Start the factory first';
   $('b-start').textContent = c.stopping ? 'stopping…' : c.running ? '● Running' : (lastCtl && lastCtl.since ? '▶ Start again' : '▶ Start factory');

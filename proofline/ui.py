@@ -16,7 +16,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .util import read_json, redact
+from .util import read_json, redact, write_json
 
 LIVE_STALE_S = 30
 WORKERS = [  # id, name, station
@@ -679,7 +679,10 @@ class Control:
             except OSError:
                 pass
 
-    def stop(self, b=None, then_start: bool = False):
+    def stop(self, b=None, then_start: bool = False, then=None):
+        """Stop this config's run; then (optionally) run `then()` once nothing is left, or start fresh."""
+        if then is None and then_start:
+            then = lambda: self.start({"fresh": True})  # noqa: E731
         with self.lock:
             if self.stopping:
                 return 409, {"error": "already stopping"}
@@ -687,8 +690,8 @@ class Control:
             if pids:
                 self.stopping = True
         if not pids:
-            if then_start:
-                return self.start({"fresh": True})
+            if then:
+                return then()
             return 409, {"error": "no run of this config is running"}
 
         def work():
@@ -696,14 +699,64 @@ class Control:
                 self._term_and_wait(pids)
             finally:
                 self.stopping = False
-            if then_start:
+            if then:
                 time.sleep(1)
-                self.start({"fresh": True})
+                then()
         threading.Thread(target=work, daemon=True).start()
-        return 200, {"ok": True, "stopping": len(pids), "restart": then_start}
+        return 200, {"ok": True, "stopping": len(pids), "restart": bool(then)}
 
     def restart(self, b=None):
         return self.stop(b, then_start=True)
+
+    FAILED = ("blocked", "failed", "reverted")
+
+    def retry_failed(self, b=None):
+        """Give every failed task a new set of tries and carry on from where the run stopped (never --fresh).
+        Passed work stays on main; tasks replaced by a newer story (stale) stay as they are."""
+        from .config import hard_stop_ts
+        st_path = Path(self.cfg["run"]["run_dir"]) / "state.json"
+        st = read_json(st_path, {}) or {}
+        ids = [t.get("id") for t in st.get("tasks", []) if t.get("status") in self.FAILED]
+        if not ids:
+            return 409, {"error": "no failed tasks to retry"}
+        if not self.cfg["run"].get("hard_stop") and not self.cfg["run"].get("budget_minutes"):
+            return 400, {"error": "set a freeze time first"}
+        new_stop = hard_stop_ts(self.cfg, time.time())
+        if new_stop - time.time() < 10 * 60:
+            return 409, {"error": "less than 10 minutes before the freeze time: set a later freeze time first"}
+
+        def requeue_and_resume():
+            st = read_json(st_path, {}) or {}  # read again: the stopped run saved its last state on the way out
+            done = []
+            for t in st.get("tasks", []):
+                if t.get("status") in self.FAILED:
+                    why = " | ".join(str(n) for n in (t.get("notes") or [])[-2:])[:900]
+                    t.update(status="pending", attempts=0, not_before=0, retries=t.get("retries", 0),
+                             retry_context=f"This task was tried before and did not pass. What went wrong last time: "
+                                           f"{why}. Do not repeat that approach; read the current code again, it may "
+                                           "have changed.")
+                    done.append(t.get("id"))
+            st["hard_stop"] = new_stop
+            st["restarts"] = 0
+            if st.get("phase") in ("final", "report", "done"):
+                st["phase"] = "tasks"
+                st.pop("final", None)
+            write_json(st_path, st)
+            try:
+                (st_path.parent / "FINALIZING").unlink()
+            except OSError:
+                pass
+            from .evidence import Evidence
+            Evidence(self.cfg["run"]["run_dir"], quiet=True).emit(
+                "human.intervention", what=f"a human asked to retry failed tasks: {', '.join(map(str, done))}",
+                via="ui")
+            return self.start({"fresh": False})
+        code, res = self.stop(then=requeue_and_resume)
+        if code == 200 and "stopping" in res:
+            res = {**res, "tasks": ids, "note": "stopping the run first; failed tasks are re-queued once it is down"}
+        elif code == 200:
+            res = {**res, "tasks": ids}
+        return code, res
 
     def stop_for_tests(self):
         if self.proc and self.proc.poll() is None:
@@ -715,7 +768,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 8790) -> Threadi
     snap = Snapshotter(cfg)
     control = Control(cfg) if cfg.get("_path") else None
     actions = {"/api/setup": "setup", "/api/clone": "clone", "/api/start": "start", "/api/answer": "answer",
-               "/api/story": "story", "/api/stop": "stop", "/api/restart": "restart"}
+               "/api/story": "story", "/api/stop": "stop", "/api/restart": "restart",
+               "/api/retry": "retry_failed"}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):

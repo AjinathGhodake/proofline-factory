@@ -587,3 +587,51 @@ def test_restart_stops_a_terminal_run_then_starts_fresh(tmp_path):
             pass
         srv.control.stop_for_tests()
         srv.shutdown()
+
+
+def test_retry_failed_requeues_only_failed_and_resumes(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    (tmp_path / "BRIEF.md").write_text("Build it.")
+    (tmp_path / "target" / ".git").mkdir(parents=True)
+    rd = tmp_path / "run"
+    rd.mkdir()
+    (rd / "FINALIZING").write_text("x")
+    (rd / "state.json").write_text(json.dumps({"phase": "done", "restarts": 4, "hard_stop": time.time() - 60,
+        "final": {"sha": "abc"}, "tasks": [
+            {"id": "T01", "status": "passed", "attempts": 1},
+            {"id": "T02", "status": "blocked", "attempts": 3, "notes": ["test ran 0 tests"]},
+            {"id": "T03", "status": "reverted", "attempts": 2},
+            {"id": "T04", "status": "stale", "attempts": 1}]}))
+    asked = []
+    srv.control.run_cmd = lambda fresh: asked.append(fresh) or ["/bin/sleep", "30"]
+    try:
+        code, res = _post(base, "/api/retry", {})
+        assert code == 200 and res["tasks"] == ["T02", "T03"], res
+        for _ in range(30):
+            if asked:
+                break
+            time.sleep(0.2)
+        assert asked == [False], "resume, never --fresh"
+        st = json.loads((rd / "state.json").read_text())
+        s = {t["id"]: t for t in st["tasks"]}
+        assert s["T01"]["status"] == "passed" and s["T04"]["status"] == "stale"
+        assert s["T02"]["status"] == "pending" and s["T02"]["attempts"] == 0 and "0 tests" in s["T02"]["retry_context"]
+        assert s["T03"]["status"] == "pending"
+        assert st["phase"] == "tasks" and "final" not in st and st["restarts"] == 0 and st["hard_stop"] > time.time()
+        assert not (rd / "FINALIZING").exists()
+        ev = [json.loads(x) for x in (rd / "events.jsonl").read_text().splitlines()]
+        assert any(e["kind"] == "human.intervention" and "T02" in e["data"]["what"] for e in ev)
+    finally:
+        srv.control.stop_for_tests()
+        srv.shutdown()
+
+
+def test_retry_failed_refuses_without_failed_tasks(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "state.json").write_text(json.dumps({"phase": "tasks", "tasks": [{"id": "T01", "status": "passed"}]}))
+    try:
+        code, res = _post(base, "/api/retry", {})
+        assert code == 409 and "no failed" in res["error"]
+    finally:
+        srv.shutdown()
