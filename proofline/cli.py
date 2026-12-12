@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -64,8 +65,8 @@ def cmd_doctor(a):
         dirty = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True).stdout.strip()
         _check(not dirty, "repo working tree clean", "dirty files will be part of the first commit" if dirty else "", critical=False)
     brief = r.get("brief")
-    _check(bool(brief and Path(brief).exists() and Path(brief).read_text().strip()), "brief file present",
-           brief or "run.brief not set", critical=False)
+    ok &= _check(bool(brief and Path(brief).exists() and Path(brief).read_text().strip()), "brief file present",
+                 brief or "run.brief not set")
     rd = Path(r["run_dir"])
     rd.mkdir(parents=True, exist_ok=True)
     ok &= _check(os.access(rd, os.W_OK), "run dir writable", str(rd))
@@ -133,6 +134,15 @@ def cmd_doctor(a):
     if r.get("push") and (repo / ".git").exists():
         p = subprocess.run(["git", "ls-remote", "--heads", r["remote"]], cwd=repo, capture_output=True, text=True, timeout=30)
         ok &= _check(p.returncode == 0, f"can reach git remote '{r['remote']}' for push", p.stderr.strip()[:200])
+        u = subprocess.run(["git", "remote", "get-url", r["remote"]], cwd=repo, capture_output=True, text=True).stdout.strip()
+        m = re.search(r"github\.com[:/]([^/]+/[^/.\s]+?)(?:\.git)?$", u)
+        if m and have("gh"):  # reading is not pushing: ask GitHub what this login may actually do
+            q = subprocess.run(["gh", "repo", "view", m.group(1), "--json", "viewerPermission", "-q", ".viewerPermission"],
+                               cwd=repo, capture_output=True, text=True, timeout=30)
+            perm = q.stdout.strip()
+            if perm:
+                ok &= _check(perm in ("WRITE", "MAINTAIN", "ADMIN"), f"push permission on {m.group(1)}: {perm}",
+                             "" if perm in ("WRITE", "MAINTAIN", "ADMIN") else "the factory cannot push to main: ask for write access or a token")
     print("doctor:", "READY" if ok else "NOT READY")
     return 0 if ok else 1
 

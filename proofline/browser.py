@@ -94,11 +94,23 @@ def check(cfg: dict, root, out_dir) -> dict:
                     if r.status >= 500 and r.url.startswith(origin) else None)
             lg = b.get("login") or {}
             if lg.get("path"):
-                page.goto(urljoin(b["url"], lg["path"]), wait_until="networkidle", timeout=30000)
-                for sel, val in (lg.get("fields") or {}).items():
-                    page.fill(sel, str(os.path.expandvars(val)))
-                page.click(lg.get("submit") or "button[type=submit]")
+                # the API often starts a few seconds after the web server: retry, and say so if it never works
+                login_url = urljoin(b["url"], lg["path"])
+                signed_in = False
+                for attempt in range(int(lg.get("tries") or 5)):
+                    page.goto(login_url, wait_until="networkidle", timeout=30000)
+                    for sel, val in (lg.get("fields") or {}).items():
+                        page.fill(sel, str(os.path.expandvars(val)))
+                    page.click(lg.get("submit") or "button[type=submit]")
+                    try:
+                        page.wait_for_url(lambda u: urlparse(u).path != urlparse(login_url).path, timeout=8000)
+                        signed_in = True
+                        break
+                    except Exception:
+                        time.sleep(3)
                 page.wait_for_load_state("networkidle", timeout=30000)
+                if not signed_in:
+                    res["problems"].append(f"login failed: still on {lg['path']} after {attempt + 1} tries")
             queue = [urljoin(b["url"], p) for p in (b.get("paths") or ["/"])]
             seen: set[str] = set()
             maxp = int(b.get("max_pages") or 8)
