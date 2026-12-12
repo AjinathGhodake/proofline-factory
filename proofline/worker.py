@@ -369,6 +369,8 @@ def _run(ctx, t, base, kws, deadline) -> str:
             mode_hint += (" This task REMOVES behaviour: delete the code and the tests that check the removed behaviour"
                           " (you may edit or delete those tests). Leave no dead code.")
         mode_hint += agent_rules(ctx, list(sel) + list(t["new_files"]))
+        if ctx.state.get("answers"):
+            mode_hint += "\nCLARIFICATIONS FROM THE HUMAN:\n" + "\n".join(f"- {a}" for a in ctx.state["answers"]) + "\n"
         req = _reqs_for(ctx, t)[0]
         test_txt = "\n".join(f"### {p}\n```\n{c[:5000]}\n```" for p, c in (snapshot or {}).items()) or "(no new test; keep the existing test suite passing)"
         ctx.beat(f"{t['id']} edit {attempt}")

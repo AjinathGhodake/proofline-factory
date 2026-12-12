@@ -8,6 +8,8 @@
   report    re-render the report from the run state
   verify    verify the event chain and manifest in the repo's factory-logs/
   status    one-screen status of the current run
+  answer    answer the factory's question (logged as a human intervention)
+  browse    start the app and click through it in a browser, with screenshots
   note      append an event (used by run.sh for supervisor restarts)
   is-done   exit 0 if the run is finished or finalizing
 """
@@ -235,6 +237,34 @@ def cmd_note(a):
     return 0
 
 
+def cmd_answer(a):
+    """A person answers the factory's question; logged as a human intervention."""
+    cfg = _cfg(a.config)
+    from .evidence import Evidence
+    from .orchestrator import answer_path
+    text = " ".join(a.text).strip()
+    if not text:
+        print("give the answer text")
+        return 2
+    Evidence(cfg["run"]["run_dir"], quiet=True).emit("human.answer", text=text[:2000])
+    answer_path(cfg).write_text(text, encoding="utf-8")
+    print("answer recorded")
+    return 0
+
+
+def cmd_browse(a):
+    cfg = _cfg(a.config)
+    from .browser import check
+    out = Path(cfg["run"]["run_dir"]) / "browser"
+    r = check(cfg, cfg["run"]["repo"], out)
+    print(f"browser check: {'OK' if r['ok'] else 'PROBLEMS'} · {len(r['pages'])} page(s) · screenshots in {out}")
+    for p in r["pages"]:
+        print(f"  {p.get('status')} {p['url']} '{p.get('title', '')}' {'; '.join(p['errors'])[:200]}")
+    for x in ([r["skipped"]] if r["skipped"] else []) + [x for x in r["problems"] if "navigation" not in x][:5]:
+        print(f"  ! {x}")
+    return 0 if r["ok"] else 1
+
+
 def cmd_is_done(a):
     cfg = _cfg(a.config)
     from .orchestrator import finalizing_flag
@@ -252,6 +282,11 @@ def main(argv=None):
             p.add_argument("--fresh", action="store_true", help="move old run state aside and start over")
         if name == "verify":
             p.add_argument("--no-tests", action="store_true")
+    p = sub.add_parser("answer")
+    p.add_argument("config")
+    p.add_argument("text", nargs="+")
+    p = sub.add_parser("browse")
+    p.add_argument("config", nargs="?", default="factory.yaml")
     p = sub.add_parser("note")
     p.add_argument("config")
     p.add_argument("kind")
@@ -259,7 +294,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     fn = {"init": cmd_init, "doctor": cmd_doctor, "probe": cmd_probe, "run": cmd_run, "watchdog": cmd_watchdog,
           "finalize": cmd_finalize, "report": cmd_report, "verify": cmd_verify, "status": cmd_status,
-          "note": cmd_note, "is-done": cmd_is_done}[a.cmd]
+          "note": cmd_note, "is-done": cmd_is_done, "answer": cmd_answer, "browse": cmd_browse}[a.cmd]
     sys.exit(fn(a) or 0)
 
 

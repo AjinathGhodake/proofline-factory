@@ -40,6 +40,16 @@ cr:                               # new stories arriving during the run
   poll_s: 10
   expect_count: 99                # keep watching for new stories until new work stops (stories are worth points)
 
+ask:
+  wait_s: 120                     # after the spec, ask a person to confirm its assumptions (proofline answer); 0 = decide alone
+
+browser:                          # final gate: start the app, click through it in headless Chromium, screenshots
+  url: null                       # e.g. http://localhost:5173
+  serve: null                     # e.g. "pnpm dev" (API + web); empty if the app is already running
+  paths: ["/"]
+  max_pages: 8
+  login: null                     # {path: /login, fields: {"input[name=email]": "$APP_USER", "input[name=password]": "$APP_PASS"}, submit: "button[type=submit]"}
+
 tasks:
   max_attempts: 3
   max_minutes: 12

@@ -1,0 +1,153 @@
+"""Browser check: start the app, open it in a real browser like a person would, click through same-origin
+links, take screenshots, and record console errors, page crashes and failed requests.
+
+Config (`browser:` in factory.yaml): serve (command that starts the app, or empty if already running), url,
+paths, max_pages, login ({path, fields: {selector: value}, submit}), ready_timeout_s.
+Results go to <repo>/factory-logs/browser/ (report.json + PNGs). Needs `pip install playwright`; the browser is
+the Playwright Chromium if installed, else any cached Chromium build, else the system Chrome.
+"""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
+from .util import write_json
+
+
+def _wait_up(url: str, timeout: float, proc=None) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        if proc is not None and proc.poll() is not None:
+            return False
+        try:
+            with urllib.request.urlopen(url, timeout=3) as r:
+                if r.status < 500:
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                return True
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
+
+
+def _launch(pw):
+    try:
+        return pw.chromium.launch(headless=True)
+    except Exception as first:
+        cache = Path.home() / "Library/Caches/ms-playwright"
+        if not cache.exists():
+            cache = Path.home() / ".cache/ms-playwright"
+        cands = sorted(cache.glob("chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium")) + \
+            sorted(cache.glob("chromium-*/chrome-mac*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")) + \
+            sorted(cache.glob("chromium-*/chrome-linux*/chrome"))
+        for exe in reversed(cands):
+            try:
+                return pw.chromium.launch(headless=True, executable_path=str(exe))
+            except Exception:
+                continue
+        try:
+            return pw.chromium.launch(headless=True, channel="chrome")
+        except Exception:
+            raise first
+
+
+def check(cfg: dict, root, out_dir) -> dict:
+    """Run the browser check. Never raises: problems come back in the result."""
+    b = cfg.get("browser") or {}
+    res = {"ok": False, "url": b.get("url"), "pages": [], "problems": [], "skipped": None}
+    if not b.get("url"):
+        res["skipped"] = "browser.url not set"
+        return res
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    proc, log = None, None
+    try:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            res["skipped"] = "playwright is not installed (pip install playwright)"
+            return res
+        if b.get("serve") and not _wait_up(b["url"], 2):
+            log = open(out / "serve.log", "w")
+            proc = subprocess.Popen(b["serve"], shell=True, cwd=str(root), stdout=log, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True, env=dict(os.environ, CI="1", BROWSER="none"))
+        if not _wait_up(b["url"], float(b.get("ready_timeout_s") or 120), proc):
+            res["problems"].append(f"the app did not answer at {b['url']}" + (" (serve exited)" if proc and proc.poll() is not None else ""))
+            return res
+        origin = "{0.scheme}://{0.netloc}".format(urlparse(b["url"]))
+        with sync_playwright() as pw:
+            br = _launch(pw)
+            page = br.new_page(viewport={"width": 1280, "height": 800})
+            errors: list[str] = []
+            page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}"[:300])
+                    if m.type == "error" and not m.text.startswith("Failed to load resource") else None)  # 5xx: see response
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"[:300]))
+            page.on("response", lambda r: errors.append(f"HTTP {r.status} {r.url}"[:300])
+                    if r.status >= 500 and r.url.startswith(origin) else None)
+            lg = b.get("login") or {}
+            if lg.get("path"):
+                page.goto(urljoin(b["url"], lg["path"]), wait_until="networkidle", timeout=30000)
+                for sel, val in (lg.get("fields") or {}).items():
+                    page.fill(sel, str(os.path.expandvars(val)))
+                page.click(lg.get("submit") or "button[type=submit]")
+                page.wait_for_load_state("networkidle", timeout=30000)
+            queue = [urljoin(b["url"], p) for p in (b.get("paths") or ["/"])]
+            seen: set[str] = set()
+            maxp = int(b.get("max_pages") or 8)
+            while queue and len(seen) < maxp:
+                u = queue.pop(0).split("#")[0]
+                if u in seen:
+                    continue
+                seen.add(u)
+                before = len(errors)
+                rec = {"url": u, "title": "", "status": None, "errors": [], "screenshot": None}
+                try:
+                    resp = page.goto(u, wait_until="networkidle", timeout=30000)
+                    rec["status"] = resp.status if resp else None
+                    rec["title"] = page.title()
+                    shot = out / f"page-{len(seen):02d}.png"
+                    page.screenshot(path=str(shot), full_page=True)
+                    rec["screenshot"] = shot.name
+                    rec["text_chars"] = len(page.inner_text("body") or "")
+                    for h in page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)"):
+                        if h.startswith(origin) and h.split("#")[0] not in seen:
+                            queue.append(h)
+                except Exception as e:
+                    rec["errors"].append(f"navigation: {e}"[:300])
+                rec["errors"] += errors[before:]
+                if rec.get("status") and rec["status"] >= 400:
+                    rec["errors"].append(f"page answered HTTP {rec['status']}")
+                if rec.get("text_chars") == 0:
+                    rec["errors"].append("blank page")
+                res["pages"].append(rec)
+            br.close()
+        res["problems"] += [f"{p['url']}: {e}" for p in res["pages"] for e in p["errors"]]
+        res["ok"] = bool(res["pages"]) and not res["problems"]
+        return res
+    except Exception as e:
+        res["problems"].append(f"browser check crashed: {type(e).__name__}: {e}"[:400])
+        return res
+    finally:
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(10)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        if log:
+            log.close()
+        try:
+            write_json(out / "report.json", res)
+        except Exception:
+            pass

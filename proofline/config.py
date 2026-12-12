@@ -81,6 +81,15 @@ DEFAULTS = {
             "deploy_url": None,
         },
     },
+    "ask": {"wait_s": 0},           # >0: after the spec, ask a person to confirm the assumptions, wait this long
+    "browser": {                    # final-gate browser check; off unless url is set
+        "url": None,                # e.g. http://localhost:5173
+        "serve": None,              # command that starts the app (API + web); empty if it is already running
+        "paths": ["/"],
+        "max_pages": 8,
+        "login": None,              # {path: /login, fields: {"input[name=email]": "$APP_USER"}, submit: "button[type=submit]"}
+        "ready_timeout_s": 120,
+    },
     "context": {
         # project rules for agents shipped inside dependencies (llms.txt). Added to every UI edit prompt.
         "rules_globs": ["node_modules/@*/*/agents/llms.txt", "node_modules/*/agents/llms.txt",

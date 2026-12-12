@@ -16,7 +16,7 @@ from .evidence import Evidence
 from .llm import LLM
 from .protocol import extract_json
 from .repo import Git, list_files, repo_map
-from . import floor
+from . import browser, floor
 from .report import write_handover, write_pack
 from .spec import diff_requirements, make_requirements, plan_tasks, requirements_md
 from .toolchain import detect, is_test_path, wrap
@@ -217,15 +217,57 @@ def phase_spec(ctx: Ctx, watcher):
         requirements_md(res["requirements"], 1, st["assumptions"]), encoding="utf-8")
     ctx.ev.emit("spec.done", requirements=len(res["requirements"]), assumptions=len(st["assumptions"]),
                 ids=[r["id"] for r in res["requirements"]])
+    ask_human(ctx)
     st["phase"] = "plan"
     ctx.save()
+
+
+def answer_path(cfg) -> Path:
+    return Path(cfg["run"]["run_dir"]) / "ANSWER.txt"
+
+
+def ask_human(ctx: Ctx):
+    """Where the brief was unclear the spec wrote assumptions. With ask.wait_s > 0 the factory asks a person to
+    confirm or correct them (status waiting_on_human), waits that long, then goes on; with no answer it keeps
+    its assumptions on purpose. Either way the decision is written down."""
+    st = ctx.state
+    qs = st.get("assumptions") or []
+    wait = float((ctx.cfg.get("ask") or {}).get("wait_s") or 0)
+    if not qs or wait <= 0 or st.get("asked"):
+        return
+    st["asked"] = True
+    ap = answer_path(ctx.cfg)
+    ap.unlink(missing_ok=True)
+    text = "The brief was unclear. I assumed:\n" + "\n".join(f"{i}. {q}" for i, q in enumerate(qs, 1))
+    (ctx.run_dir / "QUESTIONS.md").write_text(text + f"\n\nAnswer with: proofline answer <config> \"...\" "
+                                             f"(waiting up to {int(wait)} s)\n", encoding="utf-8")
+    ctx.ev.emit("human.question", questions=qs, wait_s=wait)
+    ctx.save()
+    print(f"\nQUESTION for a human (answer within {int(wait)} s with `proofline answer`):\n{text}\n", flush=True)
+    end = time.time() + wait
+    while time.time() < end:
+        ctx.beat("waiting on human")
+        if ap.exists():
+            ans = ap.read_text(encoding="utf-8").strip()
+            if ans:
+                st.setdefault("answers", []).append(ans)
+                st["assumptions"] = [f"Human answer to the open questions: {ans}"] + qs
+                ctx.save()
+                return
+        time.sleep(2)
+    ctx.ev.emit("human.no_answer", decision="kept the assumptions above, on purpose")
+
+
+def clarifications(ctx) -> str:
+    ans = ctx.state.get("answers") or []
+    return ("\nCLARIFICATIONS FROM THE HUMAN (these override any assumption):\n" + "\n".join(f"- {a}" for a in ans) + "\n") if ans else ""
 
 
 def _plan(ctx: Ctx, reqs, extra="", max_tasks=None) -> list[dict]:
     files = ctx.files()
     tests = [f for f in files if is_test_path(f)]
     rmap = repo_map(ctx.root, files, is_test_path, 12000)
-    return plan_tasks(ctx, reqs, files, rmap, tests, extra=extra,
+    return plan_tasks(ctx, reqs, files, rmap, tests, extra=extra + clarifications(ctx),
                       max_tasks=max_tasks or int(ctx.cfg["tasks"]["max_tasks"]))
 
 
@@ -478,6 +520,13 @@ def phase_final(ctx: Ctx, watcher):
                    "tests": {k: full.get(k) for k in ("passed", "failed", "errors", "skipped", "code", "parsed",
                                                        "duration", "cmd", "failing")}}
     ctx.ev.emit("final.gate", result=gates.summarize(full), regressions=len(reg), sha=st["final"]["sha"])
+    if (ctx.cfg.get("browser") or {}).get("url") and time.time() < ctx.force_at() - 180:
+        ctx.beat("browser check")
+        b = browser.check(ctx.cfg, ctx.root, ctx.root / "factory-logs" / "browser")
+        st["browser"] = {k: b.get(k) for k in ("ok", "url", "problems", "skipped")} | {"pages": len(b.get("pages", []))}
+        ctx.ev.emit("browser.check", ok=b["ok"], pages=len(b["pages"]), problems=b["problems"][:10], skipped=b["skipped"])
+        if not b["ok"] and not b["skipped"]:
+            st["limitations"].append("browser check found problems: " + "; ".join(b["problems"][:5])[:600])
     st["phase"] = "report"
     ctx.save()
 

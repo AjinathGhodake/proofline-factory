@@ -30,7 +30,8 @@ cp factory.example.yaml factory.yaml   # then edit repo, brief, models
 | retry ladder | Attempt 2 gets the exact failure; attempt 3 re-locates files and rewrites whole files; then the task is blocked and reverted | yes |
 | checkpoint | Each verified green commit is tagged `proofline/cp-N` and pushed, and an interim report is written | no |
 | change request | Polled every few seconds, applied between tasks. The requirements are diffed (v1 to v2); affected tasks go stale and new tasks jump the queue | yes, schema-checked |
-| final | Full suite against the baseline, one repair round, otherwise revert to the last green tag. Tagged `proofline/final` | maybe 1 |
+| ask | Optional: after the spec, asks a person to confirm its assumptions (`proofline answer`), else decides on purpose and writes it down | no |
+| final | Full suite against the baseline, one repair round, otherwise revert to the last green tag. Tagged `proofline/final`. Then a browser check: start the app, click through it in headless Chromium, screenshots, console errors, failed requests | maybe 1 |
 | report | `FACTORY.md` (how it worked, how it checked itself, decisions, where it got stuck), a README section for the feature, and `factory-logs/` committed: `RUN_REPORT.html`, `RUN_REPORT.md`, `report.json`, hash-chained `events.jsonl`, `llm_calls.jsonl`, every prompt and reply in `transcripts/`, `spec/`, `manifest.json`, `verify.sh`. Then `done` is sent to the scoreboard | no |
 
 **Change requests** come in from any of these, all polled:
@@ -75,6 +76,7 @@ proofline/
   repo.py          git helpers, repo map, keyword grep
   report.py        report.json, HTML, Markdown, manifest, verify.sh, FACTORY.md, README section
   floor.py         live status to an HTTP scoreboard: pipeline, heartbeats, done
+  browser.py       browser check: serve the app, click through it, screenshots and errors
   watchdog.py      separate process: stale kill, deadline finalize, scoreboard heartbeats
   prompts/*.md     every prompt, editable on site
 run.sh             supervisor (doctor, watchdog, restarts, caffeinate, stdin closed)

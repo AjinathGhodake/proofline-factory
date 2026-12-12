@@ -111,10 +111,17 @@ def test_full_run_with_change_request(tmp_path, monkeypatch):
     srv = serve(state)
     (tmp_path / "BRIEF.md").write_text("Add a subtract(a, b) function to calc.py.\n")
     py = sys.executable
+    import socket
+    sk = socket.socket()
+    sk.bind(("127.0.0.1", 0))
+    web_port = sk.getsockname()[1]
+    sk.close()
     cfg = {
         "run": {"repo": str(repo), "brief": str(tmp_path / "BRIEF.md"), "budget_minutes": 4, "stop_new_tasks_min": 2,
                 "final_gate_min": 1.8, "force_finalize_min": 0.5, "run_dir": str(tmp_path / "run")},
         "report": {"floor": {"url": f"http://127.0.0.1:{scoreboard.server_port}/v1/events"}},
+        "browser": {"url": f"http://127.0.0.1:{web_port}/", "serve": f"{py} -m http.server {web_port} --bind 127.0.0.1",
+                    "max_pages": 2},
         "models": {"endpoints": [{"name": "fake", "base_url": f"http://127.0.0.1:{srv.server_port}/v1"}],
                    "roles": {"plan": ["fake/fake-coder"], "edit": ["fake/fake-coder"]}, "retries": 2},
         "exec": {"install": "", "test": f"{py} -m pytest -q -rfE -p no:cacheprovider",
@@ -150,7 +157,10 @@ def test_full_run_with_change_request(tmp_path, monkeypatch):
                                  text=True).stdout.split("\n")) - {""}
     authors -= {"t <t@t>"}
     assert authors == {"Proofline Factory <proofline-factory@users.noreply.github.com>"}
+    assert st["browser"]["pages"] >= 1 and st["browser"]["ok"], st["browser"]
+    assert "factory-logs/browser/page-01.png" in subprocess.run(["git", "ls-files"], cwd=repo, capture_output=True, text=True).stdout
     fm = (repo / "FACTORY.md").read_text()
+    assert "- Browser: started the app and clicked through" in fm
     assert "How the factory works" in fm and "How it tested its own work" in fm and "Decisions" in fm and "got stuck" in fm
     readme = (repo / "README.md").read_text()
     assert readme.startswith("# calc") and "proofline:feature:start" in readme and "R2" in readme

@@ -19,6 +19,7 @@ STAGES = ["baseline", "spec", "plan", "build", "final-gate", "report"]
 PHASE_TO_STAGE = {"baseline": "baseline", "spec": "spec", "plan": "plan", "tasks": "build",
                   "final": "final-gate", "report": "report", "done": "report"}
 DONE_STATES = ("passed", "already-satisfied")
+HUMAN_KINDS = ("human.intervention", "human.answer")
 
 
 def _cfg(cfg: dict) -> dict:
@@ -88,7 +89,9 @@ def _now_line(st: dict, events: list[dict]) -> str:
     labels = {"phase.baseline": "Installing and running the existing tests", "phase.spec": "Reading the problem statement",
               "phase.plan": "Splitting the requirements into tasks", "cr.noticed": "A new story arrived: re-planning",
               "cr.applied": "New story planned", "cr.waiting": "All tasks done; watching for new stories",
-              "phase.final": "Final gate: full test suite on main", "run.finished": "Writing the report",
+              "phase.final": "Final gate: full test suite on main", "human.question": "Asked a human to confirm its assumptions",
+              "human.no_answer": "No answer: keeping its assumptions on purpose", "human.answer": "Got an answer from a human",
+              "browser.check": "Clicked through the app in a browser", "run.finished": "Writing the report",
               "checkpoint.green": "Checkpoint green and pushed", "checkpoint.reverted": "Checkpoint regressed: rolled back"}
     for e in reversed(events[-200:]):
         if e.get("kind") in labels:
@@ -115,9 +118,13 @@ def snapshot(cfg: dict) -> dict:
         b = by_model.setdefault(m, {"model": m, "input_tokens": 0, "output_tokens": 0})
         b["input_tokens"] += int(r.get("prompt_tokens") or 0)
         b["output_tokens"] += int(r.get("completion_tokens") or 0)
-    human = sum(1 for e in events if e.get("kind") == "human.intervention")  # same count as the run report
-    pending_question = any(e.get("kind") == "human.question" for e in events[-50:]) and not any(
-        e.get("kind") == "human.answer" for e in events[-50:])
+    human = sum(1 for e in events if e.get("kind") in HUMAN_KINDS)  # same count as the run report
+    pending_question = False
+    for e in events:
+        if e.get("kind") == "human.question":
+            pending_question = True
+        elif e.get("kind") in ("human.answer", "human.no_answer"):
+            pending_question = False
     status = "working"
     if phase == "done":
         status = "done"

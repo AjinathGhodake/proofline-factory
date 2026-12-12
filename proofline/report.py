@@ -60,7 +60,7 @@ def build(ctx_like, final: dict | None = None, events_path: Path | None = None) 
     crs = st.get("crs", [])
     base = st.get("baseline") or {}
     fin = final or st.get("final") or {}
-    interventions = [e for e in events if e["kind"] == "human.intervention"]
+    interventions = [e for e in events if e["kind"] in ("human.intervention", "human.answer")]
     restarts = [e for e in events if e["kind"] == "supervisor.restart"]
     reg = fin.get("regressions", [])
     if fin and not reg and len(done) == len(live) and all(c.get("status") == "applied" for c in crs):
@@ -102,6 +102,9 @@ def build(ctx_like, final: dict | None = None, events_path: Path | None = None) 
                       "config_hash": st.get("config_hash"), "endpoint_allowlist": st.get("allowlist"),
                       "models": st.get("models")},
         "limitations": st.get("limitations", []),
+        "browser": st.get("browser"),
+        "questions": [e["data"] for e in events if e["kind"] == "human.question"],
+        "answers": st.get("answers", []),
     }
     return rep
 
@@ -343,9 +346,20 @@ def render_factory_md(r: dict) -> str:
          "- A test that passes on the old code is rejected as not testing anything. A test the model rewrites must still fail on the old code.",
          f"- Baseline: {b.get('passed')} passed, {b.get('failed')} failed (`{b.get('cmd')}`).",
          f"- Final: {f.get('passed')} passed, {f.get('failed')} failed; new failures vs baseline: {len(r['regressions'])}." if f
-         else "- Final: the final suite did not run.", ""]
+         else "- Final: the final suite did not run."]
+    br = r.get("browser")
+    if br:
+        L.append(f"- Browser: started the app and clicked through {br.get('pages')} page(s) at {br.get('url')} in headless Chromium, "
+                 f"with screenshots in `factory-logs/browser/`: "
+                 + ("no console errors, crashes or failed requests." if br.get("ok") else
+                    (br.get("skipped") or "; ".join(br.get("problems") or [])[:400])))
+    L.append("")
     L += ["## Decisions it made, and why", ""]
-    dec = [f"- Assumption (the brief did not say): {a}" for a in r["assumptions"]]
+    dec = []
+    if r.get("questions"):
+        dec.append("- It asked a person to confirm its assumptions: "
+                   + (f"the answer was \"{r['answers'][-1]}\"." if r.get("answers") else "no answer came, so it kept them on purpose."))
+    dec += [f"- Assumption (the brief did not say): {a}" for a in r["assumptions"]]
     for c in r["crs"]:
         if c.get("summary"):
             dec.append(f"- New story {c['id']} ({c.get('source')}): {c['summary']}")

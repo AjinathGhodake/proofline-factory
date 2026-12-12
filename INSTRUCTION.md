@@ -8,7 +8,7 @@ Needs Python 3.11+, [uv](https://docs.astral.sh/uv/), git, and the target projec
 
 ```sh
 git clone <this repo> proofline && cd proofline
-uv sync --extra dev
+uv sync --extra dev                    # includes Playwright for the browser check
 .venv/bin/python -m pytest -q          # all green = the factory itself works on this machine
 ```
 
@@ -30,12 +30,15 @@ Edit `factory.yaml`:
 | `exec.install` | `auto`, or the project's setup, e.g. `pnpm install && docker compose up -d && pnpm db:reset` |
 | `cr.gh_repo` | `owner/repo`: new GitHub issues opened during the run become new stories |
 | `report.floor.url` | The status board URL (`http://SERVER:8787/v1/events`); the token goes in `FACTORY_TOKEN` |
+| `browser.url`, `browser.serve` | Where the web app answers and the command that starts it, for the browser check |
+| `ask.wait_s` | How long the factory waits for a person to answer its questions (0 = it decides alone and writes it down) |
 
 Check it, and check the model:
 
 ```sh
 .venv/bin/python -m proofline doctor factory.yaml   # repo, toolchain, endpoints, git push access
 .venv/bin/python -m proofline probe factory.yaml    # can the model return JSON and make edits?
+.venv/bin/python -m proofline browse factory.yaml   # starts the app, clicks through it, screenshots
 ```
 
 ## 3. Start a job
@@ -55,10 +58,10 @@ The stages, in order, are the ones the status board shows:
 | Stage | What happens | Where to look |
 |---|---|---|
 | `baseline` | Installs dependencies, runs the existing tests (twice, to spot flaky ones). This is the bar. | `factory-logs/baseline.json` |
-| `spec` | The brief becomes numbered requirements with acceptance criteria; anything unclear becomes a written assumption. | `<run_dir>/spec/requirements.v1.md` |
+| `spec` | The brief becomes numbered requirements with acceptance criteria; anything unclear becomes a written assumption. With `ask.wait_s` set, it then asks you to confirm those (status `waiting_on_human`). | `<run_dir>/spec/requirements.v1.md`, `<run_dir>/QUESTIONS.md` |
 | `plan` | Requirements become small tasks tied to files. | `<run_dir>/spec/tasks.json` |
 | `build` | Per task: write a test that fails, edit until it passes, gates, commit, checkpoint + push. New GitHub issues are diffed into the requirements and planned between tasks. | `git log`, tags `proofline/cp-N` |
-| `final-gate` | Full suite vs the baseline; repair once or roll back to the last green checkpoint. | tag `proofline/final` |
+| `final-gate` | Full suite vs the baseline; repair once or roll back to the last green checkpoint. Then the browser check: start the app, click through it like a person, screenshot each page, record console errors and failed requests. | tag `proofline/final`, `factory-logs/browser/` |
 | `report` | Writes `FACTORY.md`, the README section and `factory-logs/`, commits, pushes, sends `done`. | `factory-logs/RUN_REPORT.html` |
 
 Watch from another terminal (read-only):
@@ -69,7 +72,13 @@ tail -f ~/.proofline/runs/<repo>/events.jsonl          # every event, hash-chain
 ls ~/.proofline/runs/<repo>/transcripts/               # every prompt and reply
 ```
 
-If a person has to step in (answer a question, restart the machine), log it honestly; it shows on the board and in the report:
+When the factory asks a question it prints it and writes `<run_dir>/QUESTIONS.md`. Answer from another terminal (counted as a human intervention); with no answer in time, it keeps its assumptions on purpose and says so in `FACTORY.md`:
+
+```sh
+.venv/bin/python -m proofline answer factory.yaml "Prices are in USD; only admins can delete"
+```
+
+If a person has to step in any other way (restart the machine, fix Wi-Fi), log it honestly; it shows on the board and in the report:
 
 ```sh
 .venv/bin/python -m proofline note factory.yaml human.intervention what="restarted after Wi-Fi drop"
