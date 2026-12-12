@@ -396,7 +396,7 @@ function renderCalls(calls, workers) {
   }));
 }
 async function showTranscript(name) {
-  selCall = name; $('tview').hidden = false; $('tv-name').textContent = name; $('tv-body').textContent = 'loading…';
+  selCall = name; store.set('transcript', name); $('tview').hidden = false; $('tv-name').textContent = name; $('tv-body').textContent = 'loading…';
   try {
     const r = await fetch('/api/transcript?name=' + encodeURIComponent(name), {headers: {'X-Proofline': '1'}});
     const d = await r.json();
@@ -410,7 +410,7 @@ async function showTranscript(name) {
     }));
   } catch (e) { $('tv-body').textContent = 'server not reachable'; }
 }
-$('tv-close').addEventListener('click', () => { $('tview').hidden = true; selCall = null; });
+$('tv-close').addEventListener('click', () => { $('tview').hidden = true; selCall = null; store.del('transcript'); });
 
 // ---------- control room ----------
 let filled = false, lastCtl = null;
@@ -419,7 +419,7 @@ async function loadLogNames() {
     const r = await fetch('/api/logs', {headers: {'X-Proofline': '1'}});
     const d = await r.json(); const sel = $('l-name');
     for (const n of d.names || []) { const o = document.createElement('option'); o.value = n.name; o.textContent = n.label; sel.appendChild(o); }
-    sel.value = 'console'; loadLog();
+    const want = store.get('log-name', 'console'); sel.value = [...sel.options].some(o => o.value === want) ? want : 'console'; loadLog();
   } catch (e) { $('l-state').textContent = 'server not reachable'; }
 }
 let logBusy = false;
@@ -442,6 +442,35 @@ $('l-name').addEventListener('change', () => { $('l-follow').checked = true; loa
 $('l-refresh').addEventListener('click', loadLog);
 setInterval(() => { if ($('logs').open && !document.hidden) loadLog(); }, 3000);
 loadLogNames();
+// ---------- page state survives a refresh: kept in this browser only, per UI port; the token is never stored ----------
+const KEY = 'proofline-ui:' + location.port + ':';
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(KEY + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(KEY + k, JSON.stringify(v)); } catch (e) {} },
+  del(k) { try { localStorage.removeItem(KEY + k); } catch (e) {} },
+};
+const SETUP_FIELDS = ['f-brief', 'f-repo', 'f-stop', 'f-floor'];
+const DRAFT_FIELDS = [...SETUP_FIELDS, 'f-story', 'ask-a'];
+function restoreDrafts() {
+  let unsaved = false;
+  for (const id of DRAFT_FIELDS) {
+    const v = store.get('draft:' + id, null);
+    if (v != null && v !== $(id).value) { $(id).value = v; if (SETUP_FIELDS.includes(id)) unsaved = true; }
+  }
+  if (unsaved) { $('m-setup').className = 'msg err'; $('m-setup').textContent = 'unsaved changes from before the refresh: press Save setup'; }
+}
+function clearDrafts(ids) { ids.forEach(id => store.del('draft:' + id)); }
+for (const id of DRAFT_FIELDS) $(id).addEventListener('input', () => store.set('draft:' + id, $(id).value));
+for (const id of ['control', 'logs']) {
+  const d = $(id), open = store.get('open:' + id, null);
+  if (open != null) d.open = open;
+  d.addEventListener('toggle', () => store.set('open:' + id, d.open));
+}
+$('l-follow').checked = store.get('log-follow', true);
+$('l-follow').addEventListener('change', () => store.set('log-follow', $('l-follow').checked));
+$('l-name').addEventListener('change', () => store.set('log-name', $('l-name').value));
+$('f-fresh').checked = false;  // never remembered: a fresh start moves the old run aside
+if (store.get('transcript', null)) showTranscript(store.get('transcript'));
 async function act(path, body, msgId, btn) {
   const m = $(msgId); m.className = 'msg'; m.textContent = 'working…'; if (btn) btn.disabled = true;
   try {
@@ -453,11 +482,11 @@ async function act(path, body, msgId, btn) {
   } catch (e) { m.className = 'msg err'; m.textContent = e.message; return false; }
   finally { if (btn) btn.disabled = false; }
 }
-$('b-save').onclick = () => act('/api/setup', {brief: $('f-brief').value, gh_repo: $('f-repo').value.trim(), hard_stop: $('f-stop').value, floor_url: $('f-floor').value.trim(), floor_token: $('f-token').value}, 'm-setup', $('b-save')).then(ok => { if (ok) $('f-token').value = ''; });
+$('b-save').onclick = () => act('/api/setup', {brief: $('f-brief').value, gh_repo: $('f-repo').value.trim(), hard_stop: $('f-stop').value, floor_url: $('f-floor').value.trim(), floor_token: $('f-token').value}, 'm-setup', $('b-save')).then(ok => { if (ok) { $('f-token').value = ''; clearDrafts(SETUP_FIELDS); } });
 $('b-clone').onclick = async () => { if (await act('/api/setup', {gh_repo: $('f-repo').value.trim()}, 'm-setup')) act('/api/clone', {}, 'm-setup', $('b-clone')); };
 $('b-start').onclick = () => act('/api/start', {fresh: $('f-fresh').checked}, 'm-start', $('b-start'));
-$('b-answer').onclick = async () => { if (await act('/api/answer', {text: $('ask-a').value}, 'm-answer', $('b-answer'))) $('ask-a').value = ''; };
-$('b-story').onclick = async () => { if (await act('/api/story', {text: $('f-story').value}, 'm-story', $('b-story'))) $('f-story').value = ''; };
+$('b-answer').onclick = async () => { if (await act('/api/answer', {text: $('ask-a').value}, 'm-answer', $('b-answer'))) { $('ask-a').value = ''; clearDrafts(['ask-a']); } };
+$('b-story').onclick = async () => { if (await act('/api/story', {text: $('f-story').value}, 'm-story', $('b-story'))) { $('f-story').value = ''; clearDrafts(['f-story']); } };
 function twelve(hm) {
   const m = /^(\d{1,2}):(\d\d)$/.exec(hm || ''); if (!m) return '-';
   const h = +m[1]; return `${h % 12 || 12}:${m[2]} ${h < 12 ? 'AM' : 'PM'}`;
@@ -466,9 +495,10 @@ function renderControl(c, human) {
   if (!c) { $('control').hidden = true; return; }
   const su = c.setup;
   if (!filled) {  // fill the form once; never overwrite what the person is typing
+    $('f-brief').value = su.brief || '';
     $('f-repo').value = su.gh_repo || ''; $('f-stop').value = /^\d{1,2}:\d\d$/.test(su.hard_stop || '') ? su.hard_stop.padStart(5, '0') : '';
     $('f-floor').value = su.floor_url || ''; filled = true;
-    if (su.brief_chars) $('f-brief').placeholder = `Saved: ${su.brief_chars} characters in ${su.brief_path}. Paste here only to replace it.`;
+    restoreDrafts();
   }
   $('c-lamp').className = 'lamp ' + (c.running ? 'ok' : '');
   $('c-state').textContent = c.running ? 'factory running since ' + clock(c.since) : 'factory stopped';

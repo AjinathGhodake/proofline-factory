@@ -158,6 +158,16 @@ def ensure_container(ctx: Ctx):
     ctx.state["container"] = name
 
 
+def suite_broken(r: dict) -> list[str] | None:
+    """The runner started but no test ran (a missing package, bad config): every task gate would fail. Returns
+    the telling output lines, or None when the suite ran."""
+    found = int(r.get("passed") or 0) + int(r.get("failed") or 0) + int(r.get("errors") or 0)
+    if r.get("code") in (0, None) or r.get("timed_out") or found:
+        return None
+    return [ln.strip() for ln in r.get("output", "").splitlines()
+            if any(k in ln.lower() for k in ("cannot find", "missing", "not found", "error:", "econnrefused"))][:4]
+
+
 def phase_baseline(ctx: Ctx, watcher):
     st = ctx.state
     ctx.ev.emit("phase.baseline")
@@ -189,6 +199,14 @@ def phase_baseline(ctx: Ctx, watcher):
         tc["test"] = ""
     else:
         st["test_mode"] = "tests"
+        hints = suite_broken(r1)
+        if hints is not None:
+            st["suite_broken"] = True
+            st["limitations"].append("the existing test suite could not run at the start (exit "
+                                     f"{r1.get('code')}, no test ran): " + " | ".join(hints)[:400])
+            ctx.ev.emit("baseline.suite_broken", code=r1.get("code"), hints=hints)
+            print("\n!! BASELINE: the test suite exits with no test run. Check the install command. "
+                  + " | ".join(hints)[:300] + "\n", flush=True)
     base = {k: r1.get(k) for k in ("passed", "failed", "errors", "skipped", "code", "parsed", "duration", "cmd", "timed_out")}
     base.update(failing=sorted(failing), flaky=sorted(flaky))
     st["baseline"] = base

@@ -361,3 +361,13 @@ def test_command_log_redacts_and_keeps_latest(tmp_path):
     assert "$ pnpm install" in log and "exit=1" in log and "abcdefghij123" not in log
     assert "4 passed" in (tmp_path / "test-latest.log").read_text()
     assert "pnpm install" in (tmp_path / "install-latest.log").read_text()
+
+
+def test_suite_broken_detects_a_runner_that_runs_nothing():
+    from proofline.orchestrator import suite_broken
+    out = " MISSING DEPENDENCY  Cannot find dependency 'jsdom'\nError: [vitest-pool]: Failed to start forks worker\n"
+    hints = suite_broken({"code": 1, "passed": 0, "failed": 0, "errors": 0, "output": out})
+    assert hints and "jsdom" in hints[0]
+    assert suite_broken({"code": 1, "passed": 11, "failed": 1, "output": "x"}) is None
+    assert suite_broken({"code": 0, "passed": 0, "output": ""}) is None
+    assert suite_broken({"code": 124, "timed_out": True, "output": ""}) is None

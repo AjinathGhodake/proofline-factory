@@ -493,3 +493,14 @@ def test_transcript_endpoint_names_only_and_redacted(tmp_path):
         assert _get(base, "/api/transcript?name=0003-T1-edit1.json", header=False)[0] == 403
     finally:
         srv.shutdown()
+
+
+def test_saved_brief_comes_back_after_reload(tmp_path):
+    cfg, srv, base = _control_env(tmp_path)
+    try:
+        assert _post(base, "/api/setup", {"brief": "Build the loan tracker.\nLine two."})[0] == 200
+        with urllib.request.urlopen(base + "/api/snapshot") as r:
+            su = json.loads(r.read())["control"]["setup"]
+        assert su["brief"] == "Build the loan tracker.\nLine two."
+    finally:
+        srv.shutdown()

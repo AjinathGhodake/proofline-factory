@@ -387,6 +387,7 @@ class Control:
                 "setup": {"gh_repo": self.cfg["cr"].get("gh_repo"), "hard_stop": r.get("hard_stop"),
                           "floor_url": (self.cfg.get("report") or {}).get("floor", {}).get("url"),
                           "brief_chars": len(brief.read_text(errors="replace")) if brief and brief.exists() else 0,
+                          "brief": brief.read_text(errors="replace")[:300_000].rstrip("\n") if brief and brief.exists() else "",
                           "brief_path": str(brief) if brief else None, "repo_path": r["repo"],
                           "cloned": (Path(r["repo"]) / ".git").exists(),
                           "floor_token_set": bool(self._token_file() and self._token_file().exists()
