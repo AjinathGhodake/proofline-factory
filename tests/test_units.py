@@ -380,17 +380,18 @@ def test_blocked_tasks_get_one_retry_when_time_is_left():
     ev = []
     st = {"tasks": [{"id": "T01", "status": "blocked", "notes": ["failed after 3 attempts; Dialect needs to be supplied"]},
                     {"id": "T02", "status": "passed"},
-                    {"id": "T03", "status": "blocked", "retries": 1, "notes": ["x"]}]}
+                    {"id": "T03", "status": "blocked", "auto_retries": 2, "notes": ["x"]}]}
     left = {"s": 3600}
     ctx = SimpleNamespace(state=st, cfg={"tasks": {"retry_blocked": 1, "max_minutes": 12}}, save=lambda: None,
                           stop_new_at=lambda: _t.time() + left["s"], ev=SimpleNamespace(emit=lambda k, **d: ev.append(k)))
     assert requeue_blocked(ctx) is True
     t1 = st["tasks"][0]
     assert t1["status"] == "pending" and t1["retries"] == 1 and "Dialect" in t1["retry_context"]
-    assert st["tasks"][2]["status"] == "blocked" and ev == ["task.retry"]  # T03 already used its retry
+    assert st["tasks"][2]["status"] == "blocked" and ev == ["task.retry"]  # T03 already used its retries
     t1["status"] = "blocked"
-    assert requeue_blocked(ctx) is False  # one retry each
-    st["tasks"][0]["retries"] = 0
+    t1["auto_retries"] = 2
+    assert requeue_blocked(ctx) is False  # retries used up
+    st["tasks"][0]["auto_retries"] = 0
     left["s"] = 120  # too little time left before stop-new-tasks
     assert requeue_blocked(ctx) is False
 
@@ -435,20 +436,27 @@ def test_require_vitest_removed_when_globals_on(tmp_path):
     assert normalize_test_imports(tmp_path, ["backend/tests/a.test.js"]) == []  # no globals: left alone
 
 
-def test_blocked_tasks_keep_retrying_up_to_the_limit():
+def test_blocked_tasks_keep_retrying_up_to_the_limit(monkeypatch, tmp_path):
     import time as _t
     from types import SimpleNamespace
     from proofline import config as cm
     from proofline.orchestrator import requeue_blocked
-    assert cm.DEFAULTS["tasks"]["retry_blocked"] == 3
-    st = {"tasks": [{"id": "T01", "status": "blocked", "notes": ["n"]}]}
-    ctx = SimpleNamespace(state=st, cfg={"tasks": {"retry_blocked": 3, "max_minutes": 12}}, save=lambda: None,
+    assert cm.DEFAULTS["tasks"]["retry_blocked"] == 2
+    from proofline import orchestrator
+    (tmp_path / "spec").mkdir()
+    monkeypatch.setattr(orchestrator, "_plan", lambda ctx, reqs, extra="", max_tasks=None: [
+        {"title": "a", "req_ids": ["R1"], "files": ["a.py"], "new_files": [], "test_file": "", "steps": "s", "deps": []},
+        {"title": "b", "req_ids": ["R1"], "files": ["a.py"], "new_files": [], "test_file": "", "steps": "s", "deps": [1]}])
+    st = {"tasks": [{"id": "T01", "status": "blocked", "req_ids": ["R1"], "notes": ["n"]}], "requirements": []}
+    ctx = SimpleNamespace(state=st, cfg={"tasks": {"retry_blocked": 2, "max_minutes": 12}}, save=lambda: None,
+                          run_dir=tmp_path,
                           stop_new_at=lambda: _t.time() + 3600, ev=SimpleNamespace(emit=lambda k, **d: None))
     rounds = 0
     while requeue_blocked(ctx):
         rounds += 1
-        st["tasks"][0]["status"] = "blocked"  # failed again
-    assert rounds == 3 and st["tasks"][0]["retries"] == 3
+        if st["tasks"][0]["status"] == "pending":
+            st["tasks"][0]["status"] = "blocked"  # failed again
+    assert rounds == 2 and st["tasks"][0]["status"] == "superseded" and st["tasks"][0]["auto_retries"] == 2
 
 
 def test_resume_adopts_a_corrected_freeze_time():
@@ -467,3 +475,72 @@ def test_resume_adopts_a_corrected_freeze_time():
     st["phase"] = "done"
     st["hard_stop"] = 0
     assert adopt_config_freeze(ctx) is False  # a finished run is never reopened this way
+
+
+def test_probe_reports_action_protocol(tmp_path, capsys):
+    import argparse
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import yaml
+    from proofline.cli import cmd_probe
+
+    def server(good):
+        # good: True, False (prose), "fail2" (500 on turn 2), "badold" (edit whose old is not in the file)
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                if "ACTION PROBE" not in body:
+                    text = '{"ok": true, "n": 3}'
+                elif not good:
+                    text = "Sure, I will start by looking at calc.py."
+                elif "[read calc.py" in body and good == "fail2":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"boom")
+                    return
+                elif "[read calc.py" in body:
+                    old = "return a * b" if good == "badold" else "return a - b"
+                    text = json.dumps({"action": "edit", "path": "calc.py", "old": old, "new": "return a + b"})
+                else:
+                    text = json.dumps({"action": "read", "path": "calc.py"})
+                out = json.dumps({"choices": [{"message": {"content": text}}],
+                                  "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(out)
+        s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s
+    good, bad, flaky, wrong = server(True), server(False), server("fail2"), server("badold")
+    cfg = tmp_path / "proofline.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "run": {"repo": str(tmp_path), "run_dir": str(tmp_path / "run")},
+        "models": {"endpoints": [{"name": "good", "base_url": f"http://127.0.0.1:{good.server_port}/v1"},
+                                 {"name": "bad", "base_url": f"http://127.0.0.1:{bad.server_port}/v1"},
+                                 {"name": "flaky", "base_url": f"http://127.0.0.1:{flaky.server_port}/v1"},
+                                 {"name": "wrong", "base_url": f"http://127.0.0.1:{wrong.server_port}/v1"}],
+                   "roles": {"plan": ["good/m", "bad/m", "flaky/m", "wrong/m"], "edit": ["good/m", "bad/m", "flaky/m", "wrong/m"]},
+                   "retries": 1, "timeout_s": 5}}))
+    assert cmd_probe(argparse.Namespace(config=str(cfg))) == 0
+    out = capsys.readouterr().out
+    rows = {r["model"]: r for r in (json.loads(l) for l in out.splitlines() if l.startswith("{"))}
+    assert rows["good/m"]["agent_loop"] is True
+    assert rows["bad/m"]["agent_loop"] is False
+    assert rows["flaky/m"]["agent_loop"] is False and rows["flaky/m"]["agent_loop_error"]
+    assert rows["wrong/m"]["agent_loop"] is False
+    assert "not for the agent loop: bad/m, flaky/m, wrong/m" in out
+    for s in (good, bad, flaky, wrong):
+        s.shutdown()
+
+
+def test_probe_agent_loop_needs_only_the_llm():
+    from types import SimpleNamespace
+    from proofline.cli import _probe_agent_loop
+    replies = [json.dumps({"action": "read", "path": "calc.py"}),
+               json.dumps({"action": "edit", "path": "calc.py", "old": "return a - b", "new": "return a + b"})]
+    llm = SimpleNamespace(chat=lambda role, msgs, max_tokens=None: SimpleNamespace(text=replies.pop(0)))
+    assert _probe_agent_loop(llm) is True

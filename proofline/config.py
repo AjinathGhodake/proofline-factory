@@ -28,11 +28,13 @@ DEFAULTS = {
     },
     "models": {
         "endpoints": [],            # [{name, base_url, api_key_env|api_key_file|api_key, headers, extra_body, path, timeout_s, retries, start_cmd, start_log, start_wait_s}]
+        "strict_roles": False,      # True: a role uses only its own list; False: every other listed model backs it up
         "roles": {},                # {plan: ["endpoint/model", ...], edit: [...], review: [...]}
         "max_concurrency": 2,
         "timeout_s": 180,
         "temperature": 0.1,
         "max_tokens": 4096,
+        "min_max_tokens": 1024,
         "context_tokens": 32768,
         "retries": 4,
         "retries_before_fallback": 2,  # attempts on a model that has a fallback after it (429: none, moves on at once)
@@ -64,14 +66,22 @@ DEFAULTS = {
     },
     "tasks": {
         "max_attempts": 3,
-        "retry_blocked": 3,         # when the queue is empty and time is left, each blocked task is retried up to N times
+        "retry_blocked": 2,         # when the queue is empty and time is left, each blocked task is retried up to N times
         "review_tests": True,       # let the model correct its own contradictory acceptance test (once, guarded)
         "max_minutes": 12,
         "max_tasks": 12,
         "full_suite_every": 1,      # run the full suite after every N passed tasks (1 = always)
         "full_suite_max_s": 120,    # if baseline is slower than this, use every 3
         "diff_cap_lines": 800,
+        "max_lost_lines": 20,       # agent worker: a task that shrinks an existing source file by this much is refused
         "whole_file_max_lines": 150,
+        "worker": "agent",          # agent (one JSON action per turn, gates on done) | pipeline (the older fixed ladder)
+        "context_tokens": 40000,    # agent worker: older tool results are dropped from the conversation above this size
+        "review_rounds": 3,         # agent worker: an independent model (roles.review) must accept the change; at most this
+                                    # many reviews per attempt, then it passes with the objection on record. 0 = off
+        "max_steps": 30,            # agent worker: model turns per task attempt
+        "agent_commands": ["git status", "git diff", "git log", "tsc --noEmit", "pnpm exec tsc", "npx tsc",
+                           "python -m py_compile"],   # extra command prefixes the agent's `run` action may use
     },
     "deps": {                       # a test that fails only because a package is missing: add it as a dev dependency
         "auto_install": True,
@@ -97,8 +107,14 @@ DEFAULTS = {
         "max_pages": 8,
         "login": None,              # {path: /login, fields: {"input[name=email]": "$APP_USER"}, submit: "button[type=submit]"}
         "ready_timeout_s": 120,
+        "journey": None,            # a Playwright script (Python, journey(t)) that uses the app as its user would; the run is
+                                    # not PASS until it works, and each failure becomes a new task
+        "journey_rounds": 3,        # at most this many such tasks
     },
     "context": {
+        # the project's own docs, read by the planner, the agent and the reviewer
+        "docs_globs": ["README.md", "README.rst", "docs/*.md", "docs/*.rst"],
+        "docs_max_chars": 24000,
         # project rules for agents shipped inside dependencies (llms.txt). Added to every UI edit prompt.
         "rules_globs": ["node_modules/@*/*/agents/llms.txt", "node_modules/*/agents/llms.txt",
                         "*/*/node_modules/@*/*/agents/llms.txt", "*/*/node_modules/*/agents/llms.txt",

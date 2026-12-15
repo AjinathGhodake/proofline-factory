@@ -2,6 +2,7 @@
 Phases: baseline -> spec -> plan -> tasks (+ change requests) -> final -> report -> done. Resumable."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sys
@@ -10,13 +11,14 @@ import time
 from pathlib import Path
 
 from . import gates
+from .agent_context import project_docs
 from .config import hard_stop_ts
-from .cr import CRWatcher
+from .cr import CRWatcher, sha_short
 from .evidence import Evidence
 from .llm import LLM
 from .protocol import extract_json
 from .repo import Git, list_files, repo_map
-from . import browser, floor
+from . import browser, floor, messages
 from .report import write_handover, write_pack
 from .spec import diff_requirements, make_requirements, plan_tasks, requirements_md
 from .toolchain import detect, is_test_path, wrap
@@ -24,6 +26,26 @@ from .util import clock, log_command, read_json, run as run_cmd, trim_output, wr
 from .worker import fix_regression, run_task
 
 DONE_STATES = ("passed", "already-satisfied")
+FAILED = ("blocked", "failed", "reverted")
+
+
+def requeue_for_retry(t: dict, human: bool = True, guidance: str | None = None) -> str:
+    """Put a failed task back in the queue with what went wrong last time. A human retry (UI, message) starts the
+    try counter again and is counted apart; an automatic one counts a retry and starts on the next model.
+    Returns the reason given to the model."""
+    why = " | ".join(str(n) for n in (t.get("notes") or [])[-2:])[:900]
+    t.update(status="pending", not_before=0,
+             retry_context=f"This task was tried before and did not pass. What went wrong last time: {why}. "
+                           "Do not repeat that approach; read the current code again, it may have changed.")
+    if human:
+        # attempts=0 is the pipeline worker's per-try counter; the agent path only counts it up and
+        # keys its cache and history on attempt_no, so nothing there relies on the reset
+        t.update(attempts=0, retries=t.get("retries", 0), human_retries=t.get("human_retries", 0) + 1)
+    else:
+        t.update(retries=t.get("retries", 0) + 1, start_after=t.get("last_model"))
+    if guidance:
+        t.setdefault("guidance", []).append(guidance)
+    return why
 
 
 class Ctx:
@@ -245,15 +267,17 @@ def phase_baseline(ctx: Ctx, watcher):
     write_json(ctx.run_dir / "baseline.json", base | {"output_tail": trim_output(r1.get("output", ""), 4000)})
     ctx.ev.emit("baseline.done", result=gates.summarize(r1), pre_existing_failures=len(failing), flaky=len(flaky),
                 seconds=r1.get("duration"), test_mode=st["test_mode"], lang=tc.get("lang"), framework=tc.get("framework"))
+    types = gates.type_errors(ctx)
+    if types is not None:
+        st["type_baseline"] = {k: len(v) for k, v in types.items()}
+        ctx.ev.emit("baseline.types", errors=sum(len(v) for v in types.values()), cmd=tc["typecheck"])
     st["phase"] = "spec"
     ctx.save()
 
 
 def _overview(ctx: Ctx) -> str:
-    readme = next((p for p in ("README.md", "README.rst", "README.txt", "readme.md") if (ctx.root / p).exists()), None)
-    head = (ctx.root / readme).read_text(encoding="utf-8", errors="replace")[:1500] if readme else ""
     files = ctx.files()
-    return (f"README:\n{head}\n\n" if head else "") + "FILES:\n" + repo_map(ctx.root, files, is_test_path, 5000)
+    return f"PROJECT DOCS:\n{project_docs(ctx)}\n\nFILES:\n" + repo_map(ctx.root, files, is_test_path, 5000)
 
 
 def phase_spec(ctx: Ctx, watcher):
@@ -301,7 +325,24 @@ def ask_human(ctx: Ctx):
         ctx.beat("waiting on human")
         if ap.exists():
             ans = ap.read_text(encoding="utf-8").strip()
-            if ans:
+            if ans and ans not in (st.get("answers_seen") or []):
+                r = messages.route(ctx, ans)
+                if r.get("kind") == "question":  # a question back, not an answer: reply and keep waiting
+                    st.setdefault("answers_seen", []).append(ans)
+                    messages.record(ctx, _answer_cr(ans), r, "answered", messages.answer_question(ctx, ans))
+                    ctx.save()
+                    time.sleep(2)
+                    continue
+                if r.get("kind") not in ("answer", None) and not r.get("fallback"):  # a story, command or hint
+                    st.setdefault("answers_seen", []).append(ans)
+                    cr = _answer_cr(ans, r)
+                    try:
+                        apply_message(ctx, cr)
+                    except Exception as e:  # a story that failed to apply must not stop the wait
+                        _cr_failed(ctx, cr, e)
+                    time.sleep(2)
+                    continue
+                messages.record(ctx, _answer_cr(ans), r, "applied as the answer to the open questions")
                 st.setdefault("answers", []).append(ans)
                 st["assumptions"] = [f"Human answer to the open questions: {ans}"] + qs
                 ctx.save()
@@ -311,23 +352,73 @@ def ask_human(ctx: Ctx):
 
 
 def requeue_blocked(ctx) -> bool:
-    """The queue is empty and there is time left: give each blocked task one more try. The retry starts from the
-    current main (which may now have packages, fixes or answers it lacked) and is told why the last try failed."""
+    """The queue is empty and there is time left: retry each blocked task with a different approach. The first
+    automatic retry starts on the next model after the one that answered last; the second splits the task into
+    smaller chained sub-tasks. Human retries are counted apart and never use these up."""
     st = ctx.state
-    limit = int(ctx.cfg["tasks"].get("retry_blocked", 1))
+    limit = int(ctx.cfg["tasks"].get("retry_blocked", 2))
     need = float(ctx.cfg["tasks"].get("max_minutes", 12)) * 60 * 0.5
     if limit <= 0 or ctx.stop_new_at() - time.time() < need:
         return False
-    again = [t for t in st["tasks"] if t["status"] == "blocked" and t.get("retries", 0) < limit]
+    again = [t for t in st["tasks"] if t["status"] == "blocked" and t.get("auto_retries", 0) < limit
+             and not t.get("split_from")]
+    changed = False
     for t in again:
-        why = " | ".join((t.get("notes") or [])[-2:])[:900]
-        t.update(status="pending", retries=t.get("retries", 0) + 1, not_before=0,
-                 retry_context=f"This task was tried before and did not pass. What went wrong last time: {why}. "
-                               "Do not repeat that approach; read the current code again, it may have changed.")
-        ctx.ev.emit("task.retry", task=t["id"], retry=t["retries"], why=why[:300])
+        n = t.get("auto_retries", 0)
+        t["auto_retries"] = n + 1
+        if n == 0:
+            why = requeue_for_retry(t, human=False)
+            ctx.ev.emit("task.retry", task=t["id"], retry=t["retries"], why=why[:300])
+            changed = True
+            continue
+        try:
+            split_task(ctx, t, proposal=t.get("split_proposal"))
+            changed = True
+        except Exception as e:  # the planner failed: the task stays blocked, and this attempt is used up
+            ctx.ev.emit("task.split_failed", task=t["id"], error=str(e)[:300])
     if again:
         ctx.save()
-    return bool(again)
+    return changed
+
+
+def split_task(ctx, t: dict, guidance: str = "", proposal: list[dict] | None = None) -> list[str]:
+    """Replace a task that keeps failing with 2-3 smaller sub-tasks for the same requirements, chained in order.
+    The model's own split proposal (if it made one) is only a starting point: the planner still validates it."""
+    st = ctx.state
+    reqs = [r for r in st.get("requirements", []) if r["id"] in set(t.get("req_ids") or [])] or st.get("requirements", [])
+    last = (t.get("history") or [{}])[-1]
+    lines = [f"\nCONTEXT: the task below failed repeatedly as one piece. Split it into 2-3 smaller tasks for the same "
+             f"requirements, in the order they should be done.",
+             f"Original task: {t.get('title', '')}",
+             f"Original steps: {t.get('steps', '')}",
+             f"Original files: {', '.join(list(t.get('files') or []) + list(t.get('new_files') or [])) or '(none)'}",
+             f"Last attempt: {json.dumps(last, default=str)[:1200]}"]
+    if guidance:
+        lines.append(f"Guidance: {guidance}")
+    if proposal:
+        lines.append("A suggested split from the failed attempt (a starting point; keep only what is sound): "
+                     + json.dumps(proposal, default=str)[:1500])
+    subs = _assign_ids(ctx, _plan(ctx, reqs, extra="\n".join(lines) + "\n", max_tasks=3)[:3], kind=t.get("kind", "build"))
+    for i, s in enumerate(subs):
+        s["req_ids"] = list(t.get("req_ids") or s["req_ids"])
+        s["deps"] = [subs[i - 1]["id"]] if i else []
+        for k in ("allow_test_edits", "cr_version"):
+            if t.get(k) is not None:
+                s[k] = t[k]
+        # the end of the automatic ladder for this line of work: no retry or split of a sub-task without a person
+        s["split_from"], s["auto_retries"] = t["id"], int(ctx.cfg["tasks"].get("retry_blocked", 2))
+        notes = list(t.get("guidance") or []) + ([guidance] if guidance else [])
+        if notes:
+            s["guidance"] = notes
+    ids = [s["id"] for s in subs]
+    first_pending = next((i for i, x in enumerate(st["tasks"]) if x["status"] == "pending"), len(st["tasks"]))
+    st["tasks"][first_pending:first_pending] = subs
+    t["status"] = "superseded"
+    t["superseded_by"] = ids
+    write_json(ctx.run_dir / "spec" / "tasks.json", st["tasks"])
+    ctx.save()
+    ctx.ev.emit("task.split", task=t["id"], into=ids, why=" | ".join((t.get("notes") or [])[-2:])[:300])
+    return ids
 
 
 def absorb_late_answer(ctx) -> bool:
@@ -340,13 +431,118 @@ def absorb_late_answer(ctx) -> bool:
         ans = ap.read_text(encoding="utf-8").strip() if ap.exists() else ""
     except OSError:
         return False
-    if not ans or ans in (st.get("answers") or []):
+    if not ans or ans in (st.get("answers") or []) or ans in (st.get("answers_seen") or []):
         return False
+    r = messages.route(ctx, ans)
+    cr = _answer_cr(ans, r)
+    if r.get("kind") == "question":  # answered, no state change
+        st.setdefault("answers_seen", []).append(ans)
+        messages.record(ctx, cr, r, "answered", messages.answer_question(ctx, ans))
+        ctx.save()
+        return False
+    if r.get("kind") not in ("answer", None) and not r.get("fallback"):  # a story, command or hint sent as an answer
+        st.setdefault("answers_seen", []).append(ans)
+        try:
+            apply_message(ctx, cr)
+        except Exception as e:  # a story that failed to apply must not stop the tasks loop
+            _cr_failed(ctx, cr, e)
+        return True
+    messages.record(ctx, cr, r, "applied as a late answer to the open questions")
     st.setdefault("answers", []).append(ans)
     ctx.ev.emit("human.answer_applied", text=ans[:500], late=True,
                 note="answer arrived after the wait; applies to the tasks that start from now")
     ctx.save()
     return True
+
+
+def _answer_cr(ans: str, r: dict | None = None) -> dict:
+    """`proofline answer` text in the shape of a message, keyed by its content."""
+    h = sha_short(ans)
+    cr = {"key": f"answer:{h}", "source": "answer", "ref": "ANSWER.txt", "text": ans, "arrived_at": time.time(), "hash": h}
+    if r is not None:
+        cr["route"] = r
+    return cr
+
+
+def apply_message(ctx, cr: dict) -> None:
+    """Act on a person's message, between tasks. The router's reading is used if the watcher stored one."""
+    st = ctx.state
+    r = cr.get("route") or messages.route(ctx, cr["text"])
+    kind, cmd = r.get("kind"), r.get("command")
+    guidance = (str(r.get("guidance") or "").strip() or str(cr.get("text") or "").strip())[:2000]
+    by_id = {t.get("id"): t for t in st.get("tasks", [])}
+    targets = [x for x in r.get("targets") or [] if x in by_id]  # unknown ids and requirement ids are ignored
+    outcomes, replies = [], []
+    if kind in ("new_story", "change_story"):
+        try:
+            apply_cr(ctx, cr)
+        except Exception as e:
+            messages.record(ctx, cr, r, f"could not apply as a story: {type(e).__name__}: {e}"[:300])
+            raise
+        rec = next((c for c in reversed(st.get("crs", [])) if c.get("key") == cr.get("key")), {})
+        outcomes.append(f"new story {rec.get('id', '')}".strip() + (f" ({rec['status']})" if rec.get("status") else ""))
+    elif kind == "task_command" and cmd in messages.COMMANDS:
+        for tid in targets:
+            t = by_id[tid]
+            if cmd == "retry" and t.get("status") in DONE_STATES:  # green tests, but a person says the result is wrong
+                requeue_for_retry(t, guidance=guidance)
+                t["retry_context"] = (f"This task passed its tests and was committed, but a person says the result is wrong: "
+                                      f"{guidance[:900]} Read the current code. First extend the acceptance test so it fails "
+                                      "because of that problem, then fix the code. `git log -p -2 -- path/to/file` shows code that was deleted.")
+                ctx.ev.emit("task.retry", task=tid, retry=t.get("retries", 0), why="a person says the result is wrong", via="message")
+                outcomes.append(f"{tid} had passed: queued again to fix what you reported")
+            elif t.get("status") in DONE_STATES:
+                text = (f"{tid} already passed, so I didn't {cmd} it. "
+                        "If the behaviour should change, send it as a change to the story.")
+                messages.reply(ctx, text, cr.get("text", ""))
+                replies.append(text)
+                outcomes.append(f"{tid} already passed: {cmd} not applied")
+            elif cmd == "retry" and t.get("status") in FAILED:
+                why = requeue_for_retry(t, guidance=guidance)
+                ctx.ev.emit("task.retry", task=tid, retry=t.get("retries", 0), why=why[:300], via="message")
+                outcomes.append(f"{tid} queued again with the guidance")
+            elif cmd == "split" and t.get("status") in ("pending",) + FAILED:
+                try:
+                    outcomes.append(f"split {tid} into {', '.join(split_task(ctx, t, guidance))}")
+                except Exception as e:
+                    ctx.ev.emit("task.split_failed", task=tid, error=str(e)[:300])
+                    outcomes.append(f"could not split {tid}: {type(e).__name__}: {e}"[:300])
+            elif cmd == "skip" and t.get("status") in ("pending",) + FAILED:
+                t["status"] = "skipped"
+                t.setdefault("notes", []).append(f"skipped by a person: {guidance}"[:600])
+                outcomes.append(f"skipped {tid}")
+            else:
+                text = f"{tid} is {t.get('status')}, so I didn't {cmd} it."
+                messages.reply(ctx, text, cr.get("text", ""))
+                replies.append(text)
+                outcomes.append(f"{tid} is {t.get('status')}: nothing done")
+        if not targets:
+            outcomes.append("no task named: nothing done")
+    elif kind == "hint" and guidance:
+        if targets:
+            for tid in targets:
+                by_id[tid].setdefault("guidance", []).append(guidance)
+            outcomes.append(f"guidance added to {', '.join(targets)}")
+        else:
+            st.setdefault("guidance_all", []).append(guidance)
+            outcomes.append("guidance added to all upcoming tasks")
+    elif kind == "answer":
+        text = str(cr.get("text") or "").strip()
+        if text and text not in (st.get("answers") or []):
+            st.setdefault("answers", []).append(text)
+        outcomes.append("applied as an answer to the open questions")
+    elif kind == "question":
+        replies.append(messages.answer_question(ctx, cr.get("text", "")))
+        outcomes.append("answered")
+    else:
+        outcomes.append("nothing to do")
+    outcome = "; ".join(outcomes)
+    if not any(m.get("key") == cr.get("key") for m in st.get("messages", [])):
+        messages.record(ctx, cr, r, outcome, "\n\n".join(replies))
+    if kind == "task_command":
+        write_json(ctx.run_dir / "spec" / "tasks.json", st["tasks"])
+    ctx.save()
+    ctx.ev.emit("human.message_applied", key=cr.get("key"), kind=kind, outcome=outcome)
 
 
 def clarifications(ctx) -> str:
@@ -358,7 +554,7 @@ def _plan(ctx: Ctx, reqs, extra="", max_tasks=None) -> list[dict]:
     files = ctx.files()
     tests = [f for f in files if is_test_path(f)]
     rmap = repo_map(ctx.root, files, is_test_path, 12000)
-    return plan_tasks(ctx, reqs, files, rmap, tests, extra=extra + clarifications(ctx),
+    return plan_tasks(ctx, reqs, files, rmap, tests, extra=extra + clarifications(ctx), docs=project_docs(ctx),
                       max_tasks=max_tasks or int(ctx.cfg["tasks"]["max_tasks"]))
 
 
@@ -374,7 +570,7 @@ def phase_plan(ctx: Ctx, watcher):
     st = ctx.state
     ctx.ev.emit("phase.plan")
     ctx.beat("plan")
-    tasks = _assign_ids(ctx, _plan(ctx, st["requirements"]))
+    tasks = _assign_ids(ctx, _plan(ctx, [r for r in st["requirements"] if r.get("status") != "removed"]))
     st["tasks"] = tasks
     write_json(ctx.run_dir / "spec" / "tasks.json", tasks)
     ctx.ev.emit("plan.done", tasks=len(tasks), ids=[t["id"] for t in tasks])
@@ -453,6 +649,16 @@ def apply_cr(ctx: Ctx, cr: dict):
                 new_tasks=rec["task_ids"], plan_s=round(rec["applied_at"] - rec["noticed_at"], 1))
 
 
+def _cr_failed(ctx: Ctx, cr: dict, e: Exception):
+    import traceback
+    ctx.ev.emit("cr.error", error=f"{type(e).__name__}: {e}"[:300], trace=traceback.format_exc()[-1200:])
+    for c in ctx.state["crs"]:
+        if c.get("key") == cr.get("key") and c.get("status") == "applying":
+            c["status"] = "error"
+            c["error"] = f"{type(e).__name__}: {e}"[:300]
+    ctx.save()
+
+
 def _cr_progress(ctx: Ctx, green: bool):
     for c in ctx.state["crs"]:
         if c.get("status") != "applied":
@@ -516,13 +722,14 @@ def phase_tasks(ctx: Ctx, watcher):
         if t["status"] == "running":
             ctx.git.reset_to(t.get("base") or st["last_green_sha"])
             t["status"] = "pending"
+            t["resuming"] = True
             ctx.ev.emit("task.resumed", task=t["id"])
     with ctx.lock:  # change requests detected or half-applied before a crash are applied again
         half = [c for c in st["crs"] if c.get("status") == "applying"]
         st["crs"] = [c for c in st["crs"] if c.get("status") != "applying"]
         known = {c.get("key") for c in st.get("cr_pending", [])}
         st.setdefault("cr_pending", []).extend(
-            {k: c[k] for k in ("key", "source", "ref", "text", "arrived_at", "hash") if k in c}
+            {k: c[k] for k in ("key", "source", "ref", "text", "arrived_at", "hash", "route") if k in c}
             for c in half if c.get("key") not in known)
         for c in st["cr_pending"]:
             watcher.q.put(dict(c))
@@ -530,18 +737,16 @@ def phase_tasks(ctx: Ctx, watcher):
     while True:
         ctx.beat("tasks loop")
         for cr in watcher.drain():
-            if cr.get("key") in {c.get("key") for c in st["crs"]}:
+            if cr.get("key") in {c.get("key") for c in st["crs"]} | {m.get("key") for m in st.get("messages", [])}:
                 continue
             try:
-                apply_cr(ctx, cr)
+                if cr.get("source") == "inbox":
+                    apply_message(ctx, cr)
+                else:
+                    apply_cr(ctx, cr)
             except Exception as e:
-                import traceback
-                ctx.ev.emit("cr.error", error=f"{type(e).__name__}: {e}"[:300], trace=traceback.format_exc()[-1200:])
-                for c in st["crs"]:
-                    if c.get("key") == cr.get("key") and c.get("status") == "applying":
-                        c["status"] = "error"
-                        c["error"] = f"{type(e).__name__}: {e}"[:300]
-                ctx.save()
+                _cr_failed(ctx, cr, e)
+        absorb_late_answer(ctx)  # may apply a message (skip, split, retry): before the next task is chosen
         if time.time() >= ctx.stop_new_at():
             ctx.ev.emit("phase.stop_new_tasks", at=clock())
             break
@@ -556,6 +761,8 @@ def phase_tasks(ctx: Ctx, watcher):
             continue
         if t is None:
             checkpoint(ctx)
+            if journey_task(ctx):
+                continue
             applied = sum(1 for c in st["crs"] if c.get("status") == "applied")
             if ctx.cfg["cr"]["wait_for_cr"] and applied < int(ctx.cfg["cr"]["expect_count"]):
                 if not waiting_logged:
@@ -565,7 +772,8 @@ def phase_tasks(ctx: Ctx, watcher):
                 continue
             break
         waiting_logged = False
-        absorb_late_answer(ctx)
+        if t.get("status") != "pending":  # a message applied since it was picked (skip, split): choose again
+            continue
         status = run_task(ctx, t)
         if status in DONE_STATES:
             st["passed_since_cp"] = st.get("passed_since_cp", 0) + 1
@@ -579,6 +787,53 @@ def phase_tasks(ctx: Ctx, watcher):
         ctx.save()
     st["phase"] = "final"
     ctx.save()
+
+
+def check_journey(ctx: Ctx) -> dict | None:
+    """Use the finished app as its user would (browser.journey), once per commit. None when no journey is configured."""
+    st = ctx.state
+    if not (ctx.cfg.get("browser") or {}).get("journey"):
+        return None
+    sha = ctx.git.head()
+    if (st.get("journey") or {}).get("sha") != sha:
+        ctx.beat("user journey in the browser")
+        r = browser.journey(ctx.cfg, ctx.root, ctx.run_dir / "journey")
+        st["journey"] = {**r, "sha": sha, "rounds": (st.get("journey") or {}).get("rounds", 0)}
+        ctx.save()
+        ctx.ev.emit("journey.check", ok=r["ok"], passed=sum(c["ok"] for c in r["checks"]), checks=len(r["checks"]),
+                    problems=r["problems"][:10], skipped=r["skipped"])
+    return st["journey"]
+
+
+def journey_task(ctx: Ctx) -> bool:
+    """The queue is empty: if the user journey fails, queue a task to fix it. True when a task was added."""
+    st = ctx.state
+    j = check_journey(ctx)
+    if not j or j["ok"] or j["skipped"] or j["rounds"] >= int(ctx.cfg["browser"].get("journey_rounds", 3)):
+        return False
+    if time.time() > ctx.stop_new_at() - 120:
+        return False
+    changed = [p for s, p in ctx.git.name_status(st["start_sha"]) if s != "D" and not is_test_path(p)
+               and p.endswith(gates.CODE_EXT)]
+    live = [r["id"] for r in st["requirements"] if r.get("status") != "removed"]
+    said = "\n".join(f"- {x}" for x in j["problems"][:4])
+    calls = "\n".join(f"- {x}" for x in list(dict.fromkeys(j["api_errors"]))[:4])
+    t = _assign_ids(ctx, [{
+        "title": "Make the feature work for a real user in the running app", "req_ids": live, "files": changed[:8],
+        "new_files": [], "test_file": "", "deps": [],
+        "steps": "The unit tests pass, but a person using the running app in a browser hits these problems:\n" + said
+                 + (f"\nFailed requests seen in the browser:\n{calls}" if calls else "")
+                 + "\nFind the real cause by reading the code from the page to the endpoint to the service, and the project's "
+                   "docs. Your test must use real records and the real response shape, and fail because of the first problem."}])[0]
+    edit = ctx.llm.models_for("edit") if hasattr(ctx.llm, "models_for") else []
+    if len(edit) > 1:  # the first model built what does not work: let the next one look at it
+        t["start_after"] = edit[0]
+    j["rounds"] += 1
+    st["tasks"].append(t)
+    write_json(ctx.run_dir / "spec" / "tasks.json", st["tasks"])
+    ctx.save()
+    ctx.ev.emit("journey.task", task=t["id"], round=j["rounds"], problems=j["problems"][:4])
+    return True
 
 
 def mark_reverted(ctx: Ctx, why: str):
@@ -623,6 +878,11 @@ def phase_final(ctx: Ctx, watcher):
         ctx.ev.emit("browser.check", ok=b["ok"], pages=len(b["pages"]), problems=b["problems"][:10], skipped=b["skipped"])
         if not b["ok"] and not b["skipped"]:
             st["limitations"].append("browser check found problems: " + "; ".join(b["problems"][:5])[:600])
+    if time.time() < ctx.force_at() - 180:
+        check_journey(ctx)
+    j = st.get("journey")
+    if j and not j["ok"]:
+        st["limitations"].append("using the app as its user would fails: " + (j["skipped"] or "; ".join(j["problems"][:5]))[:900])
     st["phase"] = "report"
     ctx.save()
 
@@ -631,7 +891,7 @@ def phase_report(ctx: Ctx, watcher=None):
     st = ctx.state
     st["finished_at"] = time.time()
     done = sum(1 for t in st["tasks"] if t["status"] in DONE_STATES)
-    ctx.ev.emit("run.finished", tasks_done=done, tasks=len([t for t in st["tasks"] if t["status"] != "superseded"]),
+    ctx.ev.emit("run.finished", tasks_done=done, tasks=len([t for t in st["tasks"] if t["status"] not in ("superseded", "skipped")]),
                 crs_applied=sum(1 for c in st["crs"] if c.get("status") == "applied"))
     ctx.save()
     r = write_pack(ctx, st.get("final"))
@@ -642,7 +902,7 @@ def phase_report(ctx: Ctx, watcher=None):
     try:
         ctx.git.clear_lock()
         ctx.git("add", "-f", "factory-logs")
-        ctx.git.commit_all(f"proofline: run report and evidence (verdict {r['verdict']}, {r['tasks_done']}/{r['tasks_total']} tasks)")
+        ctx.git.commit_all(f"proofline: run report and evidence (verdict {r['verdict']}, {r['tasks_done']}/{r['tasks_total']} tasks)", logs=True)
     except Exception as e:  # the report files still exist on disk even if the commit fails
         print(f"evidence commit FAILED: {e}", flush=True)
     if ctx.cfg["run"]["push"]:

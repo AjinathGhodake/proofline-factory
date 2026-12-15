@@ -111,6 +111,128 @@ def _alive(pid: int) -> bool:
         return False
 
 
+def _start(b: dict, root, out: Path, res: dict):
+    """Start the app if it is not already up. Returns (process, log file, whether it answers)."""
+    proc, log = None, None
+    if b.get("serve") and not _wait_up(b["url"], 2):
+        log = open(out / "serve.log", "w")
+        proc = subprocess.Popen(b["serve"], shell=True, cwd=str(root), stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, start_new_session=True, env=dict(os.environ, CI="1", BROWSER="none"))
+    up = _wait_up(b["url"], float(b.get("ready_timeout_s") or 120), proc)
+    if not up:
+        res["problems"].append(f"the app did not answer at {b['url']}" + (" (serve exited)" if proc and proc.poll() is not None else ""))
+    return proc, log, up
+
+
+def _login(page, b: dict, res: dict):
+    lg = b.get("login") or {}
+    if not lg.get("path"):
+        return
+    # the API often starts a few seconds after the web server: retry, and say so if it never works
+    login_url = urljoin(b["url"], lg["path"])
+    signed_in = False
+    for attempt in range(int(lg.get("tries") or 5)):
+        page.goto(login_url, wait_until="networkidle", timeout=30000)
+        for sel, val in (lg.get("fields") or {}).items():
+            page.fill(sel, str(os.path.expandvars(val)))
+        page.click(lg.get("submit") or "button[type=submit]")
+        try:
+            page.wait_for_url(lambda u: urlparse(u).path != urlparse(login_url).path, timeout=8000)
+            signed_in = True
+            break
+        except Exception:
+            time.sleep(3)
+    page.wait_for_load_state("networkidle", timeout=30000)
+    if not signed_in:
+        res["problems"].append(f"login failed: still on {lg['path']} after {attempt + 1} tries")
+
+
+class _Stop(Exception):
+    """The journey cannot go on after this failed check."""
+
+
+class Journey:
+    """What a journey script gets: the signed-in page, the app's address, and check()/need() to record results."""
+
+    def __init__(self, page, base: str, res: dict):
+        self.page, self.base, self.res = page, base, res
+
+    def check(self, name: str, ok, detail: str = "") -> bool:
+        self.res["checks"].append({"name": name, "ok": bool(ok), "detail": "" if ok else str(detail)[:600]})
+        if not ok:
+            self.res["problems"].append(f"{name}: {detail}"[:700] if detail else name)
+        return bool(ok)
+
+    def need(self, name: str, ok, detail: str = ""):
+        if not self.check(name, ok, detail):
+            raise _Stop(name)
+
+
+def journey(cfg: dict, root, out_dir) -> dict:
+    """Use the running app the way its user would, with the Playwright script at `browser.journey` (a Python file with
+    journey(t), see Journey). It belongs to the person who runs the factory: no model writes or changes it. Never raises."""
+    b = cfg.get("browser") or {}
+    res = {"ok": False, "checks": [], "problems": [], "api_errors": [], "skipped": None}
+    if not b.get("url") or not b.get("journey"):
+        res["skipped"] = "browser.journey not set"
+        return res
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    proc = log = None
+    try:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            res["skipped"] = "playwright is not installed (pip install playwright)"
+            return res
+        import runpy
+        script = runpy.run_path(os.path.expanduser(b["journey"]))["journey"]
+        proc, log, up = _start(b, root, out, res)
+        if not up:
+            return res
+        with sync_playwright() as pw:
+            br = _launch(pw)
+            page = br.new_page(viewport={"width": 1400, "height": 1000})
+            page.set_default_timeout(15000)
+            _login(page, b, res)
+
+            def failed(r):
+                if r.status >= 400 and r.request.resource_type in ("fetch", "xhr"):
+                    try:
+                        body = r.text()[:300]
+                    except Exception:
+                        body = ""
+                    res["api_errors"].append(f"{r.request.method} {urlparse(r.url).path} -> HTTP {r.status} {body}")
+            page.on("response", failed)
+            page.on("pageerror", lambda e: res["api_errors"].append(f"error in the page: {e}"[:300]))
+            try:
+                if not res["problems"]:
+                    script(Journey(page, b["url"].rstrip("/"), res))
+            except _Stop:
+                pass
+            except Exception as e:
+                res["problems"].append(f"the journey stopped: {type(e).__name__}: {e}"[:500])
+            try:
+                page.screenshot(path=str(out / "journey.png"), full_page=True)
+            except Exception:
+                pass
+            br.close()
+        res["ok"] = bool(res["checks"]) and not res["problems"]
+        return res
+    except Exception as e:
+        res["problems"].append(f"the journey crashed: {type(e).__name__}: {e}"[:400])
+        return res
+    finally:
+        if proc:
+            stop_tree(proc)
+        if log:
+            log.close()
+        try:
+            write_json(out / "journey.json", res)
+        except Exception:
+            pass
+
+
 def check(cfg: dict, root, out_dir) -> dict:
     """Run the browser check. Never raises: problems come back in the result."""
     b = cfg.get("browser") or {}
@@ -127,12 +249,8 @@ def check(cfg: dict, root, out_dir) -> dict:
         except ImportError:
             res["skipped"] = "playwright is not installed (pip install playwright)"
             return res
-        if b.get("serve") and not _wait_up(b["url"], 2):
-            log = open(out / "serve.log", "w")
-            proc = subprocess.Popen(b["serve"], shell=True, cwd=str(root), stdout=log, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, start_new_session=True, env=dict(os.environ, CI="1", BROWSER="none"))
-        if not _wait_up(b["url"], float(b.get("ready_timeout_s") or 120), proc):
-            res["problems"].append(f"the app did not answer at {b['url']}" + (" (serve exited)" if proc and proc.poll() is not None else ""))
+        proc, log, up = _start(b, root, out, res)
+        if not up:
             return res
         origin = "{0.scheme}://{0.netloc}".format(urlparse(b["url"]))
         with sync_playwright() as pw:
@@ -144,25 +262,7 @@ def check(cfg: dict, root, out_dir) -> dict:
             page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"[:300]))
             page.on("response", lambda r: errors.append(f"HTTP {r.status} {r.url}"[:300])
                     if r.status >= 500 and r.url.startswith(origin) else None)
-            lg = b.get("login") or {}
-            if lg.get("path"):
-                # the API often starts a few seconds after the web server: retry, and say so if it never works
-                login_url = urljoin(b["url"], lg["path"])
-                signed_in = False
-                for attempt in range(int(lg.get("tries") or 5)):
-                    page.goto(login_url, wait_until="networkidle", timeout=30000)
-                    for sel, val in (lg.get("fields") or {}).items():
-                        page.fill(sel, str(os.path.expandvars(val)))
-                    page.click(lg.get("submit") or "button[type=submit]")
-                    try:
-                        page.wait_for_url(lambda u: urlparse(u).path != urlparse(login_url).path, timeout=8000)
-                        signed_in = True
-                        break
-                    except Exception:
-                        time.sleep(3)
-                page.wait_for_load_state("networkidle", timeout=30000)
-                if not signed_in:
-                    res["problems"].append(f"login failed: still on {lg['path']} after {attempt + 1} tries")
+            _login(page, b, res)
             queue = [urljoin(b["url"], p) for p in (b.get("paths") or ["/"])]
             seen: set[str] = set()
             maxp = int(b.get("max_pages") or 8)

@@ -91,6 +91,7 @@ def _go(tmp_path, mode):
         "exec": {"install": "", "test": f"{py} -m pytest -q -rfE -p no:cacheprovider",
                  "test_one": f"{py} -m pytest -q -rfE -p no:cacheprovider {{files}}"},
         "cr": {"inbox": str(tmp_path / "inbox"), "wait_for_cr": False},
+        "tasks": {"worker": "pipeline"},
     }
     (tmp_path / "f.yaml").write_text(yaml.safe_dump(cfg))
     run(config_mod.load(tmp_path / "f.yaml"))

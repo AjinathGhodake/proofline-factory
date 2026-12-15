@@ -23,7 +23,8 @@ def fake_ctx(tmp_path, wait_s):
     def save():
         (rd / "state.json").write_text(json.dumps(st))
     save()
-    return SimpleNamespace(cfg=cfg, state=st, run_dir=rd, ev=Evidence(rd, quiet=True), save=save, beat=lambda n="": None), cfg
+    return SimpleNamespace(cfg=cfg, state=st, run_dir=rd, ev=Evidence(rd, quiet=True), save=save, beat=lambda n="": None,
+                           lock=threading.RLock()), cfg
 
 
 def test_question_answered(tmp_path):

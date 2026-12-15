@@ -34,8 +34,12 @@ class Git:
     def branch(self) -> str:
         return self("rev-parse", "--abbrev-ref", "HEAD").strip()
 
-    def stage_all(self):
+    def stage_all(self, logs: bool = False):
+        """factory-logs/ is written by the factory itself (interim reports between tasks): it is never part of a
+        task's change, only of the final report's commit (logs=True)."""
         self("add", "-A")
+        if not logs:
+            self("reset", "-q", "--", "factory-logs", check=False)
 
     def name_status(self, base: str) -> list[tuple[str, str]]:
         self.stage_all()
@@ -53,8 +57,8 @@ class Git:
     def has_changes(self) -> bool:
         return bool(self("status", "--porcelain").strip())
 
-    def commit_all(self, msg: str) -> str | None:
-        self.stage_all()
+    def commit_all(self, msg: str, logs: bool = False) -> str | None:
+        self.stage_all(logs)
         if not self("diff", "--cached", "--name-only").strip():
             return None
         args = ["commit", "-q", "-m", msg]

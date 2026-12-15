@@ -16,6 +16,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .orchestrator import FAILED, requeue_for_retry
 from .util import read_json, redact, write_json
 
 LIVE_STALE_S = 30
@@ -63,6 +64,7 @@ def _feed_text(kind: str, d: dict) -> str:
         "llm.key_rejected": f"{model} rejected the key, skipped for an hour",
         "llm.waiting_for_models": f"All models cooling down, waiting {d.get('seconds', '')} s",
         "llm.endpoint_started": f"Started the local backup model ({d.get('endpoint', '')})",
+        "llm.endpoint_restarted": f"The local backup model had crashed: restarted it ({d.get('endpoint', '')})",
         "context.agent_rules": f"Gave the coder the repo's rules: {', '.join(map(str, d.get('files') or []))}",
         "context.component_docs": f"Gave the coder the UI kit rules + guides: {', '.join(map(str, d.get('components') or []))}",
         "llm.invalid_output": f"Model output did not parse ({d.get('tag', '')}), asking again",
@@ -75,6 +77,9 @@ def _feed_text(kind: str, d: dict) -> str:
         "human.question": "Spec Writer asks a human to confirm its assumptions",
         "human.answer": "A human answered",
         "human.no_answer": "No answer: keeping the assumptions on purpose",
+        "human.message_routed": f"Dispatcher read a message as: {d.get('read_as', '')}",
+        "human.message_applied": f"Dispatcher acted on a message: {d.get('outcome', '')}",
+        "human.reply": f"Dispatcher replied: {str(d.get('text', ''))[:160]}",
         "final.gate": "Inspector: final gate on main",
         "run.finished": "Run finished, writing the report",
     }
@@ -204,6 +209,8 @@ class Snapshotter:
         self.by_worker: dict[str, dict] = {w[0]: {"tokens": 0, "calls": 0} for w in WORKERS}
         self.holds: dict[str, tuple[str, float]] = {}
         self.human = {"questions": 0, "interventions": 0, "pending": False, "question": []}
+        self.replies = deque(maxlen=10)
+        self.read_as = None  # (ts, text) of the latest routed message
         for ref in sum(((self.cfg.get("models") or {}).get("roles") or {}).values(), []):
             self._model(ref)
 
@@ -261,6 +268,10 @@ class Snapshotter:
                 self.human["pending"] = False
             if k in ("human.intervention", "human.answer"):
                 self.human["interventions"] += 1
+            if k == "human.reply":
+                self.replies.append({"ts": e.get("ts"), "text": redact(str(d.get("text") or ""))[:2000]})
+            elif k == "human.message_routed" and d.get("read_as"):
+                self.read_as = (float(e.get("ts") or 0), str(d["read_as"])[:300])
 
     def _recent(self, prefixes, now, within=60.0) -> bool:
         return any(e.get("kind", "").startswith(prefixes) and now - float(e.get("ts") or 0) < within
@@ -307,6 +318,8 @@ class Snapshotter:
             status["browser"], doing["browser"] = "working", "clicking through the app"
         if any(c.get("status") == "applying" for c in st.get("crs", [])) or self._recent(("cr.noticed", "cr.detected"), now):
             status["dispatcher"], doing["dispatcher"] = "working", "taking in a new story"
+        elif self.read_as and now - self.read_as[0] < 300:
+            doing["dispatcher"] = f"read a message as: {self.read_as[1]}"
         elif active and self.cfg.get("cr", {}).get("gh_repo"):
             doing["dispatcher"] = "watching GitHub issues"
         if active:
@@ -351,11 +364,49 @@ class Snapshotter:
             "last_green": st.get("last_green_tag"),
             "crs": [{"id": c.get("id"), "status": c.get("status"), "source": c.get("source"), "green": bool(c.get("green_at"))}
                     for c in st.get("crs", [])],
+            "messages": _messages(st), "replies": list(reversed(self.replies)),
             "human": dict(self.human), "restarts": st.get("restarts", 0), "heartbeat_age": hb_age,
             "live": live, "workers": workers, "calls": list(reversed(self.calls)),
             "feed": [{"ts": e.get("ts"), "kind": e.get("kind", ""), "text": _feed_text(e.get("kind", ""), e.get("data") or {})}
                      for e in list(self.events)[-100:]][::-1],
         }
+
+
+def _messages(st: dict) -> list[dict]:
+    """The last 10 messages people sent, newest first: those already acted on and those read but waiting to apply."""
+    def row(m, outcome):
+        r = m.get("route") or {}
+        return {"key": str(m.get("key") or ""), "text": redact(str(m.get("text") or ""))[:1000],
+                "read_as": str(r.get("read_as") or ""), "kind": str(r.get("kind") or ""), "outcome": outcome,
+                "reply": redact(str(m.get("reply") or ""))[:2000], "at": m.get("arrived_at") or m.get("at")}
+    done = [row(m, str(m.get("outcome") or "")) for m in st.get("messages") or []]
+    waiting = [row(c, "") for c in st.get("cr_pending") or [] if c.get("source") == "inbox"]
+    return sorted(done + waiting, key=lambda m: float(m["at"] or 0), reverse=True)[:10]
+
+
+STALL_S = 180
+
+
+def apply_run_state(s: dict) -> dict:
+    """One answer to "is the factory running?" for the page. The phase in state.json is only where the run got to;
+    whether a run.sh is alive comes from Control. A stopped run must not show workers as busy."""
+    phase, c, hb = s.get("phase") or "idle", s.get("control"), s.get("heartbeat_age")
+    if c is not None:
+        alive = bool(c.get("running"))
+    else:  # no control (read-only view): trust a fresh heartbeat only
+        alive = phase not in ("idle", "done") and hb is not None and hb < 120
+    if c is not None and c.get("stopping"):
+        state = "stopping"
+    elif alive:
+        state = "stalled" if hb is not None and hb > STALL_S else "running"
+    else:
+        state = phase if phase in ("idle", "done") else "stopped"
+    s["run_state"] = state
+    if state in ("stopped", "idle", "done"):
+        for w in s.get("workers", []):
+            if w.get("status") != "idle":
+                w["status"], w["doing"] = "idle", ("factory stopped" if state == "stopped" else "")
+    return s
 
 
 PAGE = Path(__file__).parent / "web" / "index.html"
@@ -821,8 +872,6 @@ class Control:
     def restart(self, b=None):
         return self.stop(b, then_start=True)
 
-    FAILED = ("blocked", "failed", "reverted")
-
     def reported_done_at(self) -> float | None:
         """When this run told the scoreboard it is done (floor.done in events.jsonl), if the scoreboard is on.
         Reopening such a run sends `working` again, which clears our finish time and rank there."""
@@ -854,11 +903,11 @@ class Control:
             t = next((x for x in st.get("tasks", []) if x.get("id") == one), None)
             if t is None:
                 return 404, {"error": "no such task"}
-            if t.get("status") not in self.FAILED:
+            if t.get("status") not in FAILED:
                 return 409, {"error": f"{one} has not failed (it is {t.get('status')})"}
             ids = [one]
         else:
-            ids = [t.get("id") for t in st.get("tasks", []) if t.get("status") in self.FAILED]
+            ids = [t.get("id") for t in st.get("tasks", []) if t.get("status") in FAILED]
         if not ids:
             return 409, {"error": "no failed tasks to retry"}
         done_at = self.reported_done_at()
@@ -876,12 +925,8 @@ class Control:
             st = read_json(st_path, {}) or {}  # read again: the stopped run saved its last state on the way out
             done = []
             for t in st.get("tasks", []):
-                if t.get("status") in self.FAILED and t.get("id") in ids:
-                    why = " | ".join(str(n) for n in (t.get("notes") or [])[-2:])[:900]
-                    t.update(status="pending", attempts=0, not_before=0, retries=t.get("retries", 0),
-                             retry_context=f"This task was tried before and did not pass. What went wrong last time: "
-                                           f"{why}. Do not repeat that approach; read the current code again, it may "
-                                           "have changed.")
+                if t.get("status") in FAILED and t.get("id") in ids:
+                    requeue_for_retry(t)
                     done.append(t.get("id"))
             st["hard_stop"] = new_stop
             st["restarts"] = 0
@@ -967,7 +1012,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 8790) -> Threadi
                 elif path == "/api/snapshot":
                     s = snap.build()
                     s["control"] = control.status() if control else None
-                    self._json(200, s)
+                    self._json(200, apply_run_state(s))
                 else:
                     self._send(404, "text/plain", b"not found")
             except Exception as e:  # a broken snapshot must not kill the server

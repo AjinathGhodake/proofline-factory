@@ -1,0 +1,1 @@
+cargo in tanks there should be auto plan button it passed the story then should visible

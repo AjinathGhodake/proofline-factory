@@ -1,0 +1,8 @@
+Assumptions OK, with these decisions:
+1. Safety first: re-check all safety rules when generating AND again when approving (rules can change in between). Approve is blocked while any rule is broken.
+2. One order per tank (never mix two cargoes in a tank). An order may be split across several tanks. Never fill a tank above its capacity.
+3. Orders that cannot be placed safely are left out of the plan and listed with the reason, e.g. "no compatible tank" or "not enough space".
+4. Maximise net revenue with the existing netRevenueUsd logic, including tank-cleaning cost.
+5. Each tank's accessible name is exactly "3P: CO-26-00123, 1200 m3", or "3P: empty" for an unused tank.
+6. Editing a plan shows broken rules immediately. Approving saves the plan for that voyage; an approved plan is read-only.
+7. Write every decision above into FACTORY.md and the README

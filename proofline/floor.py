@@ -120,7 +120,7 @@ def snapshot(cfg: dict) -> dict:
     st = read_json(rd / "state.json", {}) or {}
     events = _jsonl(rd / "events.jsonl")
     phase = st.get("phase") or "baseline"
-    tasks = [t for t in st.get("tasks", []) if t.get("status") != "superseded"]
+    tasks = [t for t in st.get("tasks", []) if t.get("status") not in ("superseded", "skipped")]
     done = sum(1 for t in tasks if t.get("status") in DONE_STATES)
     tests = (st.get("final") or {}).get("tests") or st.get("last_green_tests") or st.get("baseline") or {}
     by_model: dict[str, dict] = {}

@@ -779,3 +779,14 @@ def test_retry_one_task_leaves_other_failed_tasks(tmp_path):
     finally:
         srv.control.stop_for_tests()
         srv.shutdown()
+
+
+def test_run_state_is_the_truth_not_the_saved_phase():
+    w = lambda: [{"id": "inspector", "status": "working", "doing": "checking T1"}]
+    s = ui.apply_run_state({"phase": "tasks", "heartbeat_age": 1700, "workers": w(), "control": {"running": False, "stopping": False}})
+    assert s["run_state"] == "stopped" and s["workers"][0]["status"] == "idle"
+    assert ui.apply_run_state({"phase": "tasks", "heartbeat_age": 5, "workers": w(), "control": {"running": True}})["run_state"] == "running"
+    assert ui.apply_run_state({"phase": "tasks", "heartbeat_age": 400, "workers": w(), "control": {"running": True}})["run_state"] == "stalled"
+    assert ui.apply_run_state({"phase": "tasks", "workers": w(), "control": {"running": True, "stopping": True}})["run_state"] == "stopping"
+    assert ui.apply_run_state({"phase": "done", "workers": w(), "control": {"running": False}})["run_state"] == "done"
+    assert ui.apply_run_state({"phase": "tasks", "heartbeat_age": 30, "workers": w(), "control": None})["run_state"] == "running"

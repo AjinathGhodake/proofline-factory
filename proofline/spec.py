@@ -32,9 +32,17 @@ def ask_json(ctx, role: str, user: str, validate, tag: str, tries: int = 3, max_
     """Ask, salvage-parse, validate; feed the exact error back. Raises Invalid after `tries`."""
     msgs = [system(), {"role": "user", "content": user}]
     last = "no reply"
+    cap = int(ctx.cfg["models"]["max_tokens"])
+    start_after = None
     for i in range(tries):
         try:
-            rep = ctx.llm.chat(role, msgs, max_tokens=max_tokens, tag=f"{tag}-{i + 1}")
+            rep = ctx.llm.chat(role, msgs, max_tokens=max_tokens, tag=f"{tag}-{i + 1}", start_after=start_after)
+            if rep.truncated:  # cut off at the token limit: once more with a bigger budget, then on another model
+                bigger = min((max_tokens or cap) * 2, cap)
+                if bigger > (max_tokens or cap):  # already at the cap: a repeat call would be identical
+                    rep = ctx.llm.chat(role, msgs, max_tokens=bigger, tag=f"{tag}-{i + 1}")
+                if rep.truncated:
+                    rep = ctx.llm.chat(role, msgs, max_tokens=max_tokens, tag=f"{tag}-{i + 1}", start_after=rep.model)
         except LLMError as e:
             last = str(e)
             ctx.ev.emit("llm.error", tag=tag, error=last[:300])
@@ -191,7 +199,7 @@ def diff_requirements(ctx, reqs: list[dict], cr_text: str, version: int) -> dict
 # ------------------------------------------------------------------ planning
 
 def plan_tasks(ctx, reqs: list[dict], files: list[str], repo_map: str, test_examples: list[str],
-               extra: str = "", max_tasks: int = 12) -> list[dict]:
+               extra: str = "", max_tasks: int = 12, docs: str = "(none)") -> list[dict]:
     existing = set(files)
     req_ids = {r["id"] for r in reqs}
 
@@ -236,10 +244,11 @@ def plan_tasks(ctx, reqs: list[dict], files: list[str], repo_map: str, test_exam
             tf = str(t.get("test_file") or "").strip()
             deps = [int(d) for d in (t.get("depends_on") or []) if str(d).isdigit() and 0 < int(d) < i]
             out.append({"title": title, "req_ids": rids, "files": fs[:4], "new_files": new[:3],
-                        "test_file": resolve(tf) or tf, "steps": str(t.get("steps") or title)[:800], "deps": deps})
+                        "test_file": resolve(tf) or tf, "steps": str(t.get("steps") or title)[:1500], "deps": deps,
+                        **({"core": True} if t.get("core") is True else {})})
         return out
 
-    user = prompt("plan", requirements=render_reqs(reqs), extra=extra, map=repo_map,
+    user = prompt("plan", requirements=render_reqs(reqs), extra=extra, map=repo_map, docs=docs,
                   framework=ctx.tc.get("framework"), test_examples=", ".join(test_examples[:8]) or "(none)",
                   max_tasks=max_tasks)
     try:

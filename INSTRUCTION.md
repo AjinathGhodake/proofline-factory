@@ -33,6 +33,7 @@ Edit `factory.yaml`:
 | `report.floor.url` | The status board URL (`http://SERVER:8787/v1/events`); the token goes in `FACTORY_TOKEN` |
 | `browser.url`, `browser.serve` | Where the web app answers and the command that starts it, for the browser check |
 | `ask.wait_s` | How long the factory waits for a person to answer its questions (0 = it decides alone and writes it down) |
+| `tasks.worker` | `agent` (default: the model works a task in turns, one JSON action each, up to `tasks.max_steps`) or `pipeline` (the older fixed ladder) |
 
 Check it, and check the model:
 
@@ -78,6 +79,8 @@ When the factory asks a question it prints it and writes `<run_dir>/QUESTIONS.md
 ```sh
 .venv/bin/python -m proofline answer factory.yaml "Prices are in USD; only admins can delete"
 ```
+
+To tell the factory anything else while it runs, use the UI box "Tell the factory something" (or drop a text file in `cr.inbox`): a new story, a change, an instruction about a task ("T03: break it into smaller steps", "retry T08 and mock the clock", "drop T18"), a hint ("use the existing renderRoutes helper"), or a question. The factory reads each message for intent within seconds and shows how it read it next to the message. Questions are answered at once in `<run_dir>/REPLIES.md` and the UI. Everything else is applied when the current task ends; a retry or split of a task that has passed by then is not applied, and the reply says to send it as a change to the story instead. `proofline answer` text is read the same way, so a question sent through it is answered rather than taken as the answer.
 
 If a person has to step in any other way (restart the machine, fix Wi-Fi), log it honestly; it shows on the board and in the report:
 

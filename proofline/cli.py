@@ -157,6 +157,31 @@ def cmd_doctor(a):
 PROBE_EDIT_SRC = "def greet(name):\n    return 'Hello ' + name\n\n\ndef add(a, b):\n    return a - b\n"
 
 
+def _probe_agent_loop(llm) -> bool:
+    """Two turns of the action protocol: a valid read of calc.py, then (given the file) one exact edit that applies."""
+    from .agent_tools import apply_edit_text, parse_action
+    from .protocol import ParseError
+    head = ("ACTION PROBE. Fix the bug: add(a, b) in calc.py must return the sum. Reply with exactly ONE JSON object per turn. "
+            'Actions: {"action": "read", "path": "calc.py"} and '
+            '{"action": "edit", "path": "calc.py", "old": "exact existing text", "new": "replacement"}. '
+            "Start by reading calc.py.")
+    msgs = [{"role": "user", "content": head}]
+    try:
+        rep = llm.chat("edit", msgs, max_tokens=300)
+        act = parse_action(rep.text)
+        if act.name != "read" or str(act.args.get("path")) != "calc.py":
+            return False
+        msgs += [{"role": "assistant", "content": rep.text},
+                 {"role": "user", "content": "[read calc.py 1-6 of 6]\n" + PROBE_EDIT_SRC + "\nNow make the fix with one edit action."}]
+        act = parse_action(llm.chat("edit", msgs, max_tokens=300).text)
+    except (ParseError, ValueError):
+        return False
+    if act.name != "edit" or str(act.args.get("path")) != "calc.py":
+        return False
+    out, _ = apply_edit_text(PROBE_EDIT_SRC, act.args.get("old"), act.args.get("new"), "calc.py")
+    return out is not None and "a + b" in out
+
+
 def cmd_probe(a):
     cfg = _cfg(a.config)
     from .llm import LLM, LLMError
@@ -190,10 +215,17 @@ def cmd_probe(a):
                 applied, errs = apply_edits(tmp, parse_edits(rep.text))
                 txt = (tmp / "calc.py").read_text()
                 row[mode] = bool(applied) and "a + b" in txt and "Hello" in txt
+            try:
+                row["agent_loop"] = _probe_agent_loop(llm)
+            except LLMError as e:
+                row["agent_loop"], row["agent_loop_error"] = False, str(e)[:200]
         except LLMError as e:
             row["error"] = str(e)[:200]
         rows.append(row)
         print(json.dumps(row))
+    bad = [r["model"] for r in rows if r.get("agent_loop") is False]
+    if bad:
+        print("\nnot for the agent loop: " + ", ".join(bad))
     print("\nUse the models with json=true and the best edit mode first in models.roles.")
     return 0
 

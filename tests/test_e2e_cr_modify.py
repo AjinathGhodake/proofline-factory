@@ -98,6 +98,7 @@ def test_cr_changes_existing_behaviour(tmp_path):
         "exec": {"install": "", "test": f"{py} -m pytest -q -rfE -p no:cacheprovider",
                  "test_one": f"{py} -m pytest -q -rfE -p no:cacheprovider {{files}}"},
         "cr": {"inbox": str(tmp_path / "inbox"), "poll_s": 0.3},
+        "tasks": {"worker": "pipeline"},
     }
     (tmp_path / "f.yaml").write_text(yaml.safe_dump(cfg))
     assert run(config_mod.load(tmp_path / "f.yaml")) == 0

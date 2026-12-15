@@ -55,7 +55,8 @@ def detect(root, ex: dict) -> dict:
             ".eslintrc", ".eslintrc.js", ".eslintrc.json", ".eslintrc.cjs", "eslint.config.js", "eslint.config.mjs"))
         tc.update(lang="node", framework=fw, install=inst,
                   test="npm test --silent" if script else one.replace(" {files}", ""), test_one=one,
-                  lint="npx eslint {files}" if has_eslint else "")
+                  lint="npx eslint {files}" if has_eslint else "",
+                  typecheck="npm run typecheck --silent" if (pkg.get("scripts") or {}).get("typecheck") else "")
         pkgs = _workspace_packages(root)
         if pkgs and (root / "pnpm-lock.yaml").exists():
             # pnpm monorepo: run each package's own test script (it may load env, start setup), filtered to the files.
@@ -64,6 +65,8 @@ def detect(root, ex: dict) -> dict:
                 fw = next((f for f in fws.values() if f != "npm"), "npm")
             tc.update(framework=fw, test="CI=1 pnpm test" if script else "CI=1 pnpm -r --if-present test",
                       test_one="{pnpm_pkgs}", workspace=[d for d in pkgs if fws[d] != "npm"] or pkgs)
+            if any('"typecheck"' in _read(root / d, "package.json") for d in pkgs):
+                tc["typecheck"] = "pnpm -r --no-bail --if-present run typecheck"  # every package, also after one fails
     elif any((root / f).exists() for f in ("pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile")) \
             or list(root.glob("*.py")):
         py = tc["py"]
@@ -100,7 +103,7 @@ def detect(root, ex: dict) -> dict:
     elif (root / "go.mod").exists():
         tc.update(lang="go", framework="go", install="go mod download", test="go test ./...",
                   test_one="go test {pkgs}", lint="go vet ./...")
-    for k in ("install", "test", "test_one", "lint"):
+    for k in ("install", "test", "test_one", "lint", "typecheck"):
         v = ex.get(k)
         if v and v != "auto":
             tc[k] = v

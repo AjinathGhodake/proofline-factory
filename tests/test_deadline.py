@@ -29,6 +29,7 @@ def test_watchdog_finalizes_at_deadline(tmp_path):
         "exec": {"install": "", "test": f"{py} -m pytest -q -rfE -p no:cacheprovider",
                  "test_one": f"{py} -m pytest -q -rfE -p no:cacheprovider {{files}}"},
         "cr": {"inbox": str(inbox), "poll_s": 0.3, "expect_count": 1},
+        "tasks": {"worker": "pipeline"},
     }
     (tmp_path / "factory.yaml").write_text(yaml.safe_dump(cfg))
     t0 = time.time()

@@ -210,6 +210,14 @@ def component_docs(ctx, paths, task_text: str = "") -> str:
     return out
 
 
+def commit_message(t: dict, summary: str = "", already: bool = False) -> str:
+    """The factory's task commit subject, e.g. 'T03 [R2] <title> (tests: ...)'."""
+    reqs = ",".join(t["req_ids"])
+    if already:
+        return f"{t['id']} [{reqs}] test: {t['title']} (already satisfied)"
+    return f"{t['id']} [{reqs}] {t['title']} (tests: {summary})"
+
+
 def _check_time(deadline: float):
     if time.time() > deadline:
         raise TaskTimeout()
@@ -384,12 +392,21 @@ def run_task(ctx, t: dict) -> str:
     start = time.time()
     deadline = min(start + float(cfg["max_minutes"]) * 60, ctx.final_gate_at())
     base = ctx.git.head()
+    if not t.pop("resuming", False):
+        t["attempt_no"] = t.get("attempt_no", 0) + 1
     t.update(status="running", base=base, started_at=start, attempts=t.get("attempts", 0))
     ctx.state["current_task"] = t["id"]
     ctx.save()
     ctx.ev.emit("task.start", task=t["id"], title=t["title"], reqs=t["req_ids"], files=t["files"] + t["new_files"])
     kws = keywords(t["title"] + " " + t["steps"])
     try:
+        if cfg.get("worker", "agent") == "agent":
+            if t.get("kind") == "remove" or not ctx.tc.get("test"):
+                t.setdefault("notes", []).append("pipeline worker used: " + (
+                    "removal task" if t.get("kind") == "remove" else "no test command"))
+                return _run(ctx, t, base, kws, deadline)
+            from .agent import run_agent
+            return run_agent(ctx, t, base, deadline)
         return _run(ctx, t, base, kws, deadline)
     except TaskTimeout:
         _safe_restore(ctx, base)
@@ -481,6 +498,8 @@ def _safe_restore(ctx, base):
 def _finish(ctx, t, status, note="", commit=None):
     t["status"] = status
     t["finished_at"] = time.time()
+    if note.rstrip().endswith("last error:"):
+        note = note.rstrip() + " (none recorded; see the task transcript)"
     if note:
         t.setdefault("notes", []).append(note)
     if commit:
@@ -507,7 +526,7 @@ def _run(ctx, t, base, kws, deadline) -> str:
             if verdict == "already":
                 full = gates.run_tests(ctx) if ctx.full_suite_now() else None
                 if full is None or not gates.regressions(ctx.state["baseline"], full, stale_tests):
-                    sha = ctx.git.commit_all(f"{t['id']} [{','.join(t['req_ids'])}] test: {t['title']} (already satisfied)")
+                    sha = ctx.git.commit_all(commit_message(t, already=True))
                     return _finish(ctx, t, "already-satisfied", "behaviour already present; acceptance test added", sha)
                 _restore(ctx, base, None)
                 test_files, snapshot = [], None
@@ -640,7 +659,7 @@ def _run(ctx, t, base, kws, deadline) -> str:
                 continue
             t.setdefault("notes", []).append("lint warnings (non-blocking)")
         summary = gates.summarize(full or test_res or {"skipped_run": True})
-        sha = ctx.git.commit_all(f"{t['id']} [{','.join(t['req_ids'])}] {t['title']} (tests: {summary})")
+        sha = ctx.git.commit_all(commit_message(t, summary))
         if not sha:
             feedback = "\nPREVIOUS ATTEMPT FAILED: your edits changed nothing. Make the change the task asks for.\n"
             ctx.ev.emit("task.attempt_failed", task=t["id"], attempt=attempt, reason="no change")

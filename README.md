@@ -25,13 +25,14 @@ cp factory.example.yaml factory.yaml   # then edit repo, brief, models
 | baseline | Detects the toolchain (Python, Node, Java Maven/Gradle, Go), installs, runs the suite twice and quarantines pre-existing and flaky failures | no |
 | spec | Turns the brief into `R1..Rn` requirements with WHEN/THEN acceptance criteria. Falls back to the brief's bullets if the model fails | yes, schema-checked |
 | plan | Small tasks (1-3 files, one behaviour), with paths checked against the real repo | yes, schema-checked |
-| tasks | For each task: pick files from a closed menu, write a failing test first, then edit | yes |
-| gates | Syntax check, anti-cheat guard (no deleted tests, skip markers, lockfile/CI/.env edits, secrets, huge diffs), the acceptance test, the full suite against the baseline, lint | no |
-| retry ladder | Attempt 2 gets the exact failure; attempt 3 re-locates files and rewrites whole files; then the task is blocked and reverted | yes |
+| tasks | For each task, the agent loop (`tasks.worker: agent`, the default): the model sends one JSON action per turn (read, grep, write the test, edit, run the test, done) for up to `tasks.max_steps` turns; the gates decide when it is done. `tasks.worker: pipeline` keeps the older fixed ladder: pick files from a closed menu, write a failing test first, then edit | yes |
+| gates | Syntax check, anti-cheat guard (no deleted tests, skip markers, lockfile/CI/.env edits, secrets, huge diffs), hollow work (existing code thrown away, dead controls, components nothing shows), new type errors (`exec.typecheck`), the acceptance test, the full suite against the baseline, lint | no |
+| review | Agent loop, when `models.roles.review` is set: another model reads the change against the requirement and the project's docs (`context.docs_globs`) and sends back concrete defects, up to `tasks.review_rounds` times. Tasks the planner marks `core` are built by that model | yes, schema-checked |
+| retry ladder | Pipeline worker: attempt 2 gets the exact failure; attempt 3 re-locates files and rewrites whole files; then the task is blocked and reverted. Either worker: when the queue is empty and time is left, a blocked task is escalated automatically, first retried (the agent loop starts on the next model), then split into 2-3 smaller chained sub-tasks; those sub-tasks get no further automatic retries | yes |
 | checkpoint | Each verified green commit is tagged `proofline/cp-N` and pushed, and an interim report is written | no |
 | change request | Polled every few seconds, applied between tasks. The requirements are diffed (v1 to v2); affected tasks go stale and new tasks jump the queue | yes, schema-checked |
 | ask | Optional: after the spec, asks a person to confirm its assumptions (`proofline answer`), else decides on purpose and writes it down | no |
-| final | Full suite against the baseline, one repair round, otherwise revert to the last green tag. Tagged `proofline/final`. Then a browser check: start the app, click through it in headless Chromium, screenshots, console errors, failed requests | maybe 1 |
+| final | Full suite against the baseline, one repair round, otherwise revert to the last green tag. Tagged `proofline/final`. Then a browser check: start the app, click through it in headless Chromium, screenshots, console errors, failed requests. With `browser.journey` set (a Playwright script you own, e.g. `journeys/tankwise_autoplan.py`), the app is also used as its user would when the task queue empties: each failure becomes a new task, and the verdict is not PASS until it works | maybe 1 |
 | report | `FACTORY.md` (how it worked, how it checked itself, decisions, where it got stuck), a README section for the feature, and `factory-logs/` committed: `RUN_REPORT.html`, `RUN_REPORT.md`, `report.json`, hash-chained `events.jsonl`, `llm_calls.jsonl`, every prompt and reply in `transcripts/`, `spec/`, `manifest.json`, `verify.sh`. Then `done` is sent to the scoreboard | no |
 
 **Change requests** come in from any of these, all polled:
@@ -41,6 +42,8 @@ cp factory.example.yaml factory.yaml   # then edit repo, brief, models
 - new GitHub issues on `cr.gh_repo`
 
 When every task is done early, the factory keeps polling for the CR until the stop-new-work time.
+
+**Messages from people** (the UI box "Tell the factory something", a file in `cr.inbox`, and `proofline answer` text) are read for intent as soon as they arrive: a new story, a change to a story, a command on a task (retry, split, skip), a hint, an answer, or a question. How each was read (`read_as`) shows in the UI within seconds. Questions are answered at once in `<run_dir>/REPLIES.md` and the UI, with no state change. Everything else is applied between tasks; the running task is never interrupted, and a command on a task that has passed meanwhile is not applied (the reply says so). When the router is unsure it treats the message as a hint, never as a destructive command; when it fails, the message is taken as a new story. GitHub issues and git/URL change requests skip the router and are always stories. The report lists every message, how it was read and what was done.
 
 **Time budget** (from `run.hard_stop`, e.g. `"16:30"`):
 - 30 minutes before: start no new task.
@@ -66,7 +69,9 @@ Commits are `T03 [R2] <title> (tests: N passed, ...)`, carry no AI trailers, and
 ```
 proofline/
   orchestrator.py  state machine, checkpoints, change requests, final gate, finalize
-  worker.py        one task: localize, test-first, edit, gates, retry ladder
+  agent.py         one task as an agent loop: one JSON action per turn, gates on done
+  worker.py        one task, pipeline worker: localize, test-first, edit, gates, retry ladder
+  messages.py      reads each human message for intent; answers questions
   llm.py           OpenAI-compatible client: allowlist, backoff, breaker, fallback, cache, call log
   protocol.py      JSON salvage, SEARCH/REPLACE + FILE blocks, fuzzy apply
   gates.py         test runs, regression vs baseline, syntax, anti-cheat

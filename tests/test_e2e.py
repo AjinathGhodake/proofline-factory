@@ -127,6 +127,7 @@ def test_full_run_with_change_request(tmp_path, monkeypatch):
         "exec": {"install": "", "test": f"{py} -m pytest -q -rfE -p no:cacheprovider",
                  "test_one": f"{py} -m pytest -q -rfE -p no:cacheprovider {{files}}"},
         "cr": {"inbox": str(inbox), "poll_s": 0.3, "expect_count": 1},
+        "tasks": {"worker": "pipeline"},
     }
     (tmp_path / "factory.yaml").write_text(yaml.safe_dump(cfg))
     c = config_mod.load(tmp_path / "factory.yaml")

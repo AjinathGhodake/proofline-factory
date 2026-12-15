@@ -55,7 +55,7 @@ def build(ctx_like, final: dict | None = None, events_path: Path | None = None) 
         bm["avg_latency_s"] = round(bm["latency"] / bm["ok"], 1) if bm["ok"] else None
         del bm["latency"]
     tasks = st.get("tasks", [])
-    live = [t for t in tasks if t["status"] not in ("superseded", "stale")]
+    live = [t for t in tasks if t["status"] not in ("superseded", "skipped", "stale")]
     done = [t for t in live if t["status"] in ("passed", "already-satisfied")]
     crs = st.get("crs", [])
     base = st.get("baseline") or {}
@@ -63,7 +63,8 @@ def build(ctx_like, final: dict | None = None, events_path: Path | None = None) 
     interventions = [e for e in events if e["kind"] in ("human.intervention", "human.answer")]
     restarts = [e for e in events if e["kind"] == "supervisor.restart"]
     reg = fin.get("regressions", [])
-    if fin and not reg and len(done) == len(live) and all(c.get("status") == "applied" for c in crs):
+    journey_ok = not ((ctx_like.cfg.get("browser") or {}).get("journey")) or bool((st.get("journey") or {}).get("ok"))
+    if fin and not reg and journey_ok and len(done) == len(live) and all(c.get("status") == "applied" for c in crs):
         verdict = "PASS"
     elif done:
         verdict = "PARTIAL"
@@ -89,7 +90,8 @@ def build(ctx_like, final: dict | None = None, events_path: Path | None = None) 
         "requirement_history": st.get("req_history", []),
         "assumptions": st.get("assumptions", []),
         "tasks": [{k: t.get(k) for k in ("id", "title", "req_ids", "status", "attempts", "commit", "tests_added",
-                                          "test_result", "notes", "cr_version", "kind", "started_at", "finished_at")} for t in tasks],
+                                          "test_result", "notes", "cr_version", "kind", "started_at", "finished_at")}
+                  | _loop_use(t) for t in tasks],
         "crs": crs,
         "usage": usage,
         "failures": [{"ts": e["ts"], "task": e["data"].get("task"), "attempt": e["data"].get("attempt"),
@@ -105,8 +107,30 @@ def build(ctx_like, final: dict | None = None, events_path: Path | None = None) 
         "browser": st.get("browser"),
         "questions": [e["data"] for e in events if e["kind"] == "human.question"],
         "answers": st.get("answers", []),
+        "messages": [{"text": m.get("text", ""), "read_as": (m.get("route") or {}).get("read_as", ""),
+                      "kind": (m.get("route") or {}).get("kind", ""), "outcome": m.get("outcome", ""),
+                      "reply": m.get("reply", ""), "at": m.get("at")} for m in st.get("messages", [])],
     }
     return rep
+
+
+def _loop_use(t: dict) -> dict:
+    """Steps and models used across a task's attempts (from its history)."""
+    hist = [h for h in t.get("history") or [] if isinstance(h, dict)]
+    return {"steps": sum(int(h.get("steps") or 0) for h in hist),
+            "models": list(dict.fromkeys(m for h in hist for m in h.get("models") or []))}
+
+
+def _messages_md(r: dict) -> list[str]:
+    if not r.get("messages"):
+        return []
+    L = ["", "## Messages from people"]
+    for m in r["messages"]:
+        L += [f"- {clock(m['at']) if m.get('at') else ''} \"{' '.join(m['text'][:300].split())}\"",
+              f"  - Read as: {m.get('read_as') or m.get('kind') or '-'}", f"  - Done: {m.get('outcome') or '-'}"]
+        if m.get("reply"):
+            L.append(f"  - Reply: {' '.join(m['reply'][:500].split())}")
+    return L
 
 
 def render_md(r: dict) -> str:
@@ -117,10 +141,11 @@ def render_md(r: dict) -> str:
     L += ["## Tests", f"- Baseline: {b.get('passed')} passed, {b.get('failed')} failed, {b.get('errors')} errors (`{b.get('cmd')}`)",
           f"- Final: {f.get('passed')} passed, {f.get('failed')} failed, {f.get('errors')} errors" if f else "- Final: not run",
           f"- New failures vs baseline: {len(r['regressions'])}", ""]
-    L += ["## Requirements → tasks → commits", "| Req | Task | Status | Commit | Tests |", "|---|---|---|---|---|"]
+    L += ["## Requirements → tasks → commits", "| Req | Task | Status | Commit | Tests | Steps | Models |",
+          "|---|---|---|---|---|---|---|"]
     for t in r["tasks"]:
         L.append(f"| {','.join(t['req_ids'] or [])} | {t['id']} {t['title']} | {t['status']} | {(t.get('commit') or '')[:8]} | "
-                 f"{', '.join(t.get('tests_added') or [])} |")
+                 f"{', '.join(t.get('tests_added') or [])} | {t.get('steps') or ''} | {', '.join(t.get('models') or [])} |")
     if r["crs"]:
         L += ["", "## Change requests"]
         for c in r["crs"]:
@@ -129,6 +154,7 @@ def render_md(r: dict) -> str:
                   f"first commit {clock(c['first_commit_at']) if c.get('first_commit_at') else '-'}, back to green {clock(c['green_at']) if c.get('green_at') else '-'}",
                   "", f"> {c.get('text', '')[:600]}", "", f"Summary: {c.get('summary', '')}",
                   f"Impact: {json.dumps(c.get('impact', {}))}", ""]
+    L += _messages_md(r)
     u = r["usage"]
     L += ["", "## Models and usage", f"{u['calls']} calls ({u['ok']} ok, {u['failed']} failed, {u['cached']} cached), "
           f"{u['prompt_tokens']} prompt + {u['completion_tokens']} completion tokens"]
@@ -202,14 +228,22 @@ def render_html(r: dict) -> str:
                  f"<p>Modified: {_e(', '.join(imp.get('modified', [])) or '–')} · Added: {_e(', '.join(imp.get('added', [])) or '–')} · "
                  f"Removed: {_e(', '.join(imp.get('removed', [])) or '–')} · Stale tasks: {_e(', '.join(imp.get('stale_tasks', [])) or '–')} · "
                  f"New tasks: {_e(', '.join(imp.get('new_tasks', [])) or '–')}</p></div>")
-    H.append("<h2>Traceability: requirement → task → commit → test</h2><table><tr><th>Req</th><th>Task</th><th>Status</th><th>Attempts</th><th>Commit</th><th>Acceptance test</th><th>Result</th></tr>")
+    H.append("<h2>Traceability: requirement → task → commit → test</h2><table><tr><th>Req</th><th>Task</th><th>Status</th><th>Attempts</th><th>Commit</th><th>Acceptance test</th><th>Result</th><th>Steps</th><th>Models</th></tr>")
     for t in r["tasks"]:
         H.append(f"<tr><td>{_e(','.join(t['req_ids'] or []))}</td><td>{_e(t['id'])} {_e(t['title'])}"
                  f"{' <span class=muted>(CR v' + _e(t.get('cr_version')) + ')</span>' if t.get('cr_version') else ''}</td>"
                  f"<td>{STATUS_ICON.get(t['status'], '')} {_e(t['status'])}</td><td>{_e(t.get('attempts'))}</td>"
                  f"<td><code>{_e((t.get('commit') or '')[:8])}</code></td><td>{_e(', '.join(t.get('tests_added') or []))}</td>"
-                 f"<td>{_e(t.get('test_result') or '')}</td></tr>")
+                 f"<td>{_e(t.get('test_result') or '')}</td><td>{_e(t.get('steps') or '')}</td>"
+                 f"<td>{_e(', '.join(t.get('models') or []))}</td></tr>")
     H.append("</table>")
+    if r.get("messages"):
+        H.append("<h2>Messages from people</h2><table><tr><th>Time</th><th>Message</th><th>Read as</th><th>What was done</th></tr>")
+        for m in r["messages"]:
+            H.append(f"<tr><td class=muted>{clock(m['at']) if m.get('at') else ''}</td><td>{_e(m['text'][:600])}</td>"
+                     f"<td>{_e(m.get('read_as') or m.get('kind'))}</td><td>{_e(m.get('outcome'))}"
+                     f"{'<br><span class=muted>Reply: ' + _e(m['reply'][:800]) + '</span>' if m.get('reply') else ''}</td></tr>")
+        H.append("</table>")
     H.append(f"<h2>Requirements (v{_e(r['req_version'])})</h2><table><tr><th>ID</th><th>Requirement</th><th>Acceptance</th></tr>")
     for q in r["requirements"]:
         H.append(f"<tr><td>{_e(q['id'])}{' <span class=muted>' + _e(q.get('status')) + '</span>' if q.get('status') else ''}</td><td>{_e(q['text'])}</td>"
@@ -374,8 +408,9 @@ def render_factory_md(r: dict) -> str:
     stuck += [f"- {x}" for x in r["limitations"]]
     L += stuck or ["- Nothing blocked."]
     L += [f"- Automatic restarts by the supervisor: {r['supervisor_restarts']}.",
-          f"- Human interventions: {r['human_interventions']} (each one is logged as an event in `factory-logs/events.jsonl`).", "",
-          "## Cost", "",
+          f"- Human interventions: {r['human_interventions']} (each one is logged as an event in `factory-logs/events.jsonl`)."]
+    L += _messages_md(r)
+    L += ["", "## Cost", "",
           f"{u['calls']} model calls, {u['prompt_tokens']} input + {u['completion_tokens']} output tokens:"]
     L += [f"- `{m}`: {v['ok']} ok, {v['failed']} failed, {v['tokens']} tokens" for m, v in u["by_model"].items()]
     L += ["", "## Trail", "",

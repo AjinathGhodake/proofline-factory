@@ -42,7 +42,7 @@ class Evidence:
         self.path.touch(exist_ok=True)
         self.quiet = quiet
 
-    def emit(self, kind: str, **data) -> dict:
+    def emit(self, kind: str, /, **data) -> dict:  # positional-only: an event may carry its own "kind" field
         data = json.loads(json.dumps(data, default=str, ensure_ascii=False))
         with open(self.path, "a+b") as f:
             fcntl.flock(f, fcntl.LOCK_EX)

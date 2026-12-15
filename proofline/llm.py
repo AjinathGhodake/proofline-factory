@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import ssl
 import threading
 import time
@@ -20,6 +21,10 @@ from .util import atomic_write, redact
 
 
 class LLMError(Exception):
+    pass
+
+
+class EmptyReply(LLMError):
     pass
 
 
@@ -82,6 +87,11 @@ class Reply:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached: bool = False
+    finish_reason: str = ""  # "stop", "length", or "" when the server sent none
+
+    @property
+    def truncated(self) -> bool:
+        return self.finish_reason == "length"
 
 
 class RateLimited(Exception):
@@ -146,7 +156,10 @@ class LLM:
         self.beat = None  # set by the orchestrator: heartbeat callback during long calls
         self._start_lock = threading.Lock()
         self.slow: dict[str, int] = {}
+        self.empty: dict[str, int] = {}
+        self.last_reasoning_chars = 0
         self._started: set[str] = set()
+        self._tl = threading.local()  # per call: live tag/model and reasoning/loop-cut counts (calls may overlap)
 
     # -- routing
     def has_key(self, ref: str) -> bool:
@@ -159,7 +172,7 @@ class LLM:
 
     def models_for(self, role: str) -> list[str]:
         refs = list(self.roles.get(role) or self.roles.get("edit") or [])
-        for r in self.roles.values():
+        for r in ([] if self.m.get("strict_roles") and refs else self.roles.values()):
             for x in r:
                 if x not in refs:
                     refs.append(x)
@@ -178,19 +191,26 @@ class LLM:
             self.recent = self.recent[-200:]
 
     def chat(self, role: str, messages: list[dict], max_tokens: int | None = None,
-             temperature: float | None = None, tag: str = "") -> Reply:
-        mt = int(max_tokens or self.m["max_tokens"])
+             temperature: float | None = None, tag: str = "", start_after: str | None = None,
+             cache_salt: str = "", until=None) -> Reply:
+        """`until(text)` returns the length at which a streamed reply is complete, or None: the stream is cut there."""
+        self._tl.until = until
+        mt = max(int(max_tokens or self.m["max_tokens"]), int(self.m.get("min_max_tokens", 1024)))
         messages = fit(messages, int(self.m["context_tokens"] * 0.8) - mt)
         temp = self.m["temperature"] if temperature is None else temperature
         last = None
         for _round in range(3):
             tried = False
             refs = [r for r in self.models_for(role) if not (self.breaker.get(r) and self.breaker[r][1] > time.time())]
+            if start_after in refs:
+                k = refs.index(start_after) + 1
+                refs = refs[k:] + refs[:k]
             for i, ref in enumerate(refs):
                 tried = True
                 try:
-                    r = self._call(ref, messages, mt, temp, tag, has_fallback=i < len(refs) - 1)
+                    r = self._call(ref, messages, mt, temp, tag, has_fallback=i < len(refs) - 1, cache_salt=cache_salt)
                     self.breaker[ref] = [0, 0]
+                    self.empty[ref] = 0
                     self._note_speed(ref, r, has_fallback=i < len(refs) - 1)
                     return r
                 except (EgressBlocked, DeadlineHit):
@@ -203,6 +223,16 @@ class LLM:
                     continue
                 except LLMError as e:
                     last = e
+                    if isinstance(e, EmptyReply):  # a model that keeps answering nothing is skipped for a while
+                        self.empty[ref] = self.empty.get(ref, 0) + 1
+                        if self.empty[ref] >= 2 and i < len(refs) - 1:
+                            ep = self.endpoints.get(ref.split("/", 1)[0]) or {}
+                            cool = float(ep.get("demote_s") or self.m.get("demote_s") or 300)
+                            self.breaker[ref] = [0, time.time() + cool]
+                            self.empty[ref] = 0
+                            if self.ev:
+                                self.ev.emit("llm.empty_demoted", model=ref, cool_s=round(cool))
+                            continue
                     if str(e).startswith(("http 401", "http 402", "http 403")):  # wrong key or no credit left:
                         self.breaker[ref] = [0, time.time() + 3600]           # it will not fix itself mid-run
                         if self.ev:
@@ -218,7 +248,7 @@ class LLM:
             if tried:
                 break
             # every model's breaker is open: wait for the first to close instead of failing instantly
-            wake = min(b[1] for b in self.breaker.values() if b[1])
+            wake = min(b[1] for b in list(self.breaker.values()) if b[1])
             wait = max(1.0, wake - time.time())
             if self.deadline and time.time() + wait > self.deadline:
                 raise DeadlineHit("run deadline reached while all models were unavailable")
@@ -263,6 +293,38 @@ class LLM:
                 self._beat(f"starting {ep['name']} model server")
                 time.sleep(3)
 
+    def _restart_server(self, ep: dict) -> bool:
+        """A local model server can lose its generation thread (out of memory) and still answer /models, so it looks up
+        while every call fails. Stop it, only if the process on the port really is start_cmd's, and start it again."""
+        import shlex
+        import signal
+        import subprocess
+        u = urlparse(ep["base_url"])
+        if not ep.get("start_cmd") or u.hostname not in ("127.0.0.1", "localhost") or not u.port:
+            return False
+        words = [w for w in shlex.split(ep["start_cmd"]) if not w.startswith("-")]
+        name = next((w for w in words if not re.match(r"(python[\d.]*|node|bash|sh|uv|uvx|env)$", os.path.basename(w), re.I)), None)
+        with self._start_lock:
+            try:
+                out = subprocess.run(["lsof", "-nP", f"-iTCP:{u.port}", "-sTCP:LISTEN", "-t"],
+                                     capture_output=True, text=True, timeout=10).stdout
+                pids = [int(x) for x in out.split()]
+                for pid in pids:
+                    cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True,
+                                         timeout=10).stdout
+                    if not name or os.path.basename(name) not in cmd:
+                        return False
+                for pid in pids:
+                    os.kill(pid, signal.SIGKILL)  # its generation thread is gone: there is nothing to finish cleanly
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return False
+            self._started.discard(ep["name"])
+            time.sleep(1)
+        if self.ev:
+            self.ev.emit("llm.endpoint_restarted", endpoint=ep["name"], why="its generation thread died (usually out of memory)")
+        self._ensure_started(ep)
+        return True
+
     def _note_speed(self, ref: str, r, has_fallback: bool):
         """A model that is slower than its endpoint's min_tok_s on `slow_calls` replies in a row (replies of at
         least 150 tokens) is skipped for `demote_s` seconds, so calls go to the next model in the chain; it is
@@ -297,7 +359,7 @@ class LLM:
             with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=True) + "\n")
 
-    def _read(self, resp, ep, t_start: float) -> tuple[str, dict]:
+    def _read(self, resp, ep, t_start: float) -> tuple[str, dict, str]:
         """Read a streamed (SSE) or plain JSON completion. Socket timeout = idle timeout between chunks."""
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if "event-stream" not in ctype:
@@ -306,13 +368,16 @@ class LLM:
                 raise LLMError(f"unexpected response shape: {str(data)[:200]}")
             msg = data["choices"][0].get("message") or {}
             text = msg.get("content") or ""
+            finish = data["choices"][0].get("finish_reason") or ""
+            self._meta()["reasoning"] = len(msg.get("reasoning") or msg.get("reasoning_content") or "")
             cut = find_loop(text)
             if cut is None:
                 cut = find_block_repeat(text)
             if cut is not None:
-                self.last_loop_cut = len(text) - cut
+                self._meta()["loop_cut"] = len(text) - cut
                 text = text[:cut]
-            return text, data.get("usage") or {}
+                finish = "length"
+            return text, data.get("usage") or {}, finish
         parts, usage, last_beat = [], {}, time.time()
         cap = float(self.m.get("max_call_s") or 900)
         size, next_check = 0, 800
@@ -321,15 +386,22 @@ class LLM:
         finally:
             self._live_clear()
 
+    def _meta(self) -> dict:
+        """This thread's current call: reasoning characters and loop-cut size, read when the call is logged."""
+        m = getattr(self._tl, "meta", None)
+        if m is None:
+            m = self._tl.meta = {"reasoning": 0, "loop_cut": 0}
+        return m
+
     def _live_write(self, chars: int, started: float, parts=None):
         """Progress of the reply in flight, for `proofline ui`: tag, model, size and the redacted last ~400 characters
         of the reply; never keys or headers."""
         try:
             now = time.time()
-            if now - getattr(self, "_live_last", 0.0) < 1.0:
+            if now - getattr(self._tl, "live_last", 0.0) < 1.0:
                 return
-            self._live_last = now
-            tag, model = getattr(self, "_live_ctx", ("", ""))
+            self._tl.live_last = now
+            tag, model = getattr(self._tl, "live_ctx", ("", ""))
             atomic_write(self.run_dir / "live.json", json.dumps(
                 {"tag": tag, "model": model, "started": round(started, 3), "chars": chars,
                  "est_tokens": chars // 4, "ts": round(now, 3),
@@ -339,12 +411,13 @@ class LLM:
 
     def _live_clear(self):
         try:
-            self._live_last = 0.0
+            self._tl.live_last = 0.0
             (self.run_dir / "live.json").unlink(missing_ok=True)
         except Exception:
             pass
 
     def _stream(self, resp, t_start, parts, usage, last_beat, cap, size, next_check):
+        finish = ""
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -362,10 +435,21 @@ class LLM:
                 usage = d["usage"]
             ch = (d.get("choices") or [{}])[0] or {}
             delta = ch.get("delta") or ch.get("message") or {}
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+            reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+            if reasoning:
+                self._meta()["reasoning"] += len(reasoning)
             if delta.get("content"):
                 parts.append(delta["content"])
                 size += len(delta["content"])
                 self._live_write(size, t_start, parts)
+                until = getattr(self._tl, "until", None)
+                if until and "}" in delta["content"]:
+                    text = "".join(parts)
+                    end = until(text)
+                    if end is not None:
+                        return text[:end], {}, "stop"
                 if size >= next_check:  # stop a degenerate repetition loop instead of paying for it
                     next_check = size + 400
                     text = "".join(parts)
@@ -373,8 +457,8 @@ class LLM:
                     if cut is None:
                         cut = find_block_repeat(text)
                     if cut is not None:
-                        self.last_loop_cut = len(text) - cut
-                        return text[:cut], {}
+                        self._meta()["loop_cut"] = len(text) - cut
+                        return text[:cut], {}, "length"
             now = time.time()
             if now - last_beat > 20:
                 self._beat("streaming model reply")
@@ -383,23 +467,26 @@ class LLM:
                 raise LLMError(f"reply took longer than {cap:.0f}s")
             if self.deadline and now > self.deadline:
                 raise DeadlineHit("run deadline reached while streaming")
-        return "".join(parts), usage
+        return "".join(parts), usage, finish
 
-    def _call(self, ref, messages, max_tokens, temperature, tag, has_fallback: bool = False) -> Reply:
+    def _call(self, ref, messages, max_tokens, temperature, tag, has_fallback: bool = False,
+              cache_salt: str = "") -> Reply:
         ep_name, model = ref.split("/", 1)
-        self._live_ctx = (tag, ref)
+        self._tl.live_ctx = (tag, ref)
         ep = self.endpoints[ep_name]
         url = ep["base_url"].rstrip("/") + ep.get("path", "/chat/completions")
         host = urlparse(url).hostname
         if host not in self.allow:
             raise EgressBlocked(f"host {host} is not in the endpoint allowlist")
+        if ep.get("context_tokens"):  # this endpoint's own limit, e.g. what fits in the Mac's memory
+            messages = fit(messages, int(int(ep["context_tokens"]) * 0.8) - max_tokens)
         if ep.get("no_think") and messages and messages[-1]["role"] == "user":  # Qwen3 soft switch
             messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n/no_think"}]
         body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature}
         if ep.get("stream", True):
             body["stream"] = True
         body.update(ep.get("extra_body") or {})
-        key = hashlib.sha256(json.dumps([url, body], sort_keys=True).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps([url, body, cache_salt], sort_keys=True).encode()).hexdigest()
         cp = self.cache / f"{key}.json"
         try:
             cached = json.loads(cp.read_text()) if cp.exists() else None
@@ -407,7 +494,7 @@ class LLM:
             cached = None
         if cached and cached.get("text"):
             self._log(model=ref, tag=tag, ok=True, cached=True, latency=0, prompt_tokens=0, completion_tokens=0)
-            return Reply(cached["text"], ref, 0.0, cached=True)
+            return Reply(cached["text"], ref, 0.0, cached=True, finish_reason="stop")
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json",
                    "User-Agent": "proofline-factory/1.0",
                    **(ep.get("headers") or {})}
@@ -416,7 +503,7 @@ class LLM:
             headers["Authorization"] = "Bearer " + api_key
         data_bytes = json.dumps(body).encode()
         self._ensure_started(ep)
-        err = None
+        err, empty, restarted = None, False, False
         attempts = int(ep.get("retries") or self.m["retries"])
         if has_fallback:  # a later model can take the call: do not spend minutes on this one
             attempts = min(attempts, int(ep.get("retries_before_fallback") or self.m.get("retries_before_fallback", 2)))
@@ -427,34 +514,40 @@ class LLM:
             self._beat(f"model call {tag} attempt {attempt + 1}")
             t0 = time.time()
             wait = min(30.0, 2 ** attempt + random.random())
+            empty = False
             try:
                 with self.limiter:
                     req = urllib.request.Request(url, data=data_bytes, headers=headers, method="POST")
                     kw = {"context": self.ctx} if url.startswith("https") else {}
-                    self.last_loop_cut = 0
+                    meta = self._tl.meta = {"reasoning": 0, "loop_cut": 0}
                     with urllib.request.urlopen(req, timeout=timeout, **kw) as resp:
-                        raw_text, usage = self._read(resp, ep, t0)
-                self.last_had_reasoning = "<think>" in raw_text.lower()
+                        raw_text, usage, finish = self._read(resp, ep, t0)
+                had_reasoning = "<think>" in raw_text.lower()
                 text = strip_think(raw_text)
                 if not text.strip():
-                    raise LLMError("empty content (the model may have spent max_tokens on reasoning)")
+                    raise EmptyReply("empty content (the model may have spent max_tokens on reasoning)")
                 text = text.encode("utf-8", "replace").decode("utf-8")
                 lat = time.time() - t0
                 self.limiter.success()
                 self.note_outcome(True)
-                atomic_write(cp, json.dumps({"text": text}, ensure_ascii=True))
-                self.n += 1
+                if finish != "length":
+                    atomic_write(cp, json.dumps({"text": text}, ensure_ascii=True))
+                with self.lock:  # one number per call, taken once: file and log row always agree
+                    self.n += 1
+                    tname = f"{self.n:04d}-{tag or 'call'}.json"
                 try:
-                    (self.tdir / f"{self.n:04d}-{tag or 'call'}.json").write_text(
+                    (self.tdir / tname).write_text(
                         json.dumps({"model": ref, "tag": tag, "messages": messages, "reply": text}, ensure_ascii=True, indent=1))
                 except OSError:
                     pass
                 pt = int(usage.get("prompt_tokens") or 0) or sum(len(m["content"]) for m in messages) // 4
                 ct = int(usage.get("completion_tokens") or 0) or len(text) // 4
                 self._log(model=ref, tag=tag, ok=True, cached=False, latency=round(lat, 2), prompt_tokens=pt,
-                          completion_tokens=ct, attempt=attempt + 1, estimated_tokens=not usage, transcript=f"{self.n:04d}-{tag or 'call'}.json",
-                          **({"loop_cut_chars": self.last_loop_cut} if self.last_loop_cut else {}))
-                return Reply(text, ref, lat, pt, ct)
+                          completion_tokens=ct, finish_reason=finish, reasoning_chars=meta["reasoning"], attempt=attempt + 1, estimated_tokens=not usage, transcript=tname,
+                          **({"loop_cut_chars": meta["loop_cut"]} if meta["loop_cut"] else {}))
+                # the last finished call, for readers such as probe
+                self.last_had_reasoning, self.last_reasoning_chars, self.last_loop_cut = had_reasoning, meta["reasoning"], meta["loop_cut"]
+                return Reply(text, ref, lat, pt, ct, finish_reason=finish)
             except DeadlineHit:
                 raise
             except urllib.error.HTTPError as e:
@@ -463,6 +556,11 @@ class LLM:
                 except Exception:
                     detail = ""
                 err = f"http {e.code}: {detail}"
+                if "generation thread died" in detail and not restarted:
+                    restarted = True
+                    self._log(model=ref, tag=tag, ok=False, error=err[:300], attempt=attempt + 1)
+                    if self._restart_server(ep):
+                        continue
                 if e.code == 429:
                     ra = e.headers.get("Retry-After") if e.headers else None
                     ra_s = None
@@ -483,12 +581,13 @@ class LLM:
                     raise LLMError(err)
             except Exception as e:  # network, timeouts, IncompleteRead, odd bodies: all retryable
                 err = f"{type(e).__name__}: {e}"
+                empty = isinstance(e, EmptyReply)
             self.note_outcome(False)
             self._log(model=ref, tag=tag, ok=False, error=str(err)[:300], attempt=attempt + 1, latency=round(time.time() - t0, 2))
             if self.deadline and time.time() + wait > self.deadline:
                 raise DeadlineHit("run deadline reached during backoff")
             time.sleep(wait)
-        raise LLMError(f"{ref}: {err}")
+        raise (EmptyReply if empty else LLMError)(f"{ref}: {err}")
 
     def stats(self) -> dict:
         s = {"calls": 0, "ok": 0, "failed": 0, "cached": 0, "prompt_tokens": 0, "completion_tokens": 0,

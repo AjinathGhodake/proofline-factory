@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 from .toolchain import is_test_path, parse_results, test_one_cmd
@@ -163,6 +164,103 @@ def anticheat(ctx, base: str, protected: dict[str, str] | None = None, allow_tes
     if added + removed > cap:
         problems.append(f"diff too large ({added + removed} lines > {cap}); keep the change focused")
     return sorted(set(problems))
+
+
+UI_EXT = (".tsx", ".jsx", ".vue", ".svelte")
+CODE_EXT = JS_EXT + (".vue", ".svelte", ".py", ".java", ".kt", ".go", ".rb", ".cs")
+EMPTY_HANDLER = re.compile(r"\bon[A-Z]\w*=\{\s*(?:async\s*)?\([^()]*\)\s*=>\s*(?:\{\s*\}|undefined|null|void 0)\s*\}")
+NOT_DONE = re.compile(r"\bnot (?:yet )?implemented\b|\bcoming soon\b", re.I)
+REMOVAL_ASKED = re.compile(r"\b(remove|delete|drop|strip|get rid of)\b", re.I)
+
+
+def hollow(ctx, t: dict, base: str) -> list[str]:
+    """A green test is not enough: existing code thrown away, controls that do nothing, a component nothing shows."""
+    cap = int(ctx.cfg["tasks"].get("max_lost_lines", 20))
+    status = {p: s for s, p in ctx.git.name_status(base)}
+    added: dict[str, list[str]] = {}
+    removed: dict[str, list[str]] = {}
+    old = new = None
+    in_hunk = False
+    for line in ctx.git.diff(base, unified=0).splitlines():
+        if line.startswith("diff --git "):
+            old = new = None
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif not in_hunk:
+            if line.startswith("--- a/"):
+                old = line[6:]
+            elif line.startswith("+++ b/"):
+                new = line[6:]
+        elif line.startswith("+") and new:
+            added.setdefault(new, []).append(line[1:].strip())
+        elif line.startswith("-") and old:
+            removed.setdefault(old, []).append(line[1:].strip())
+    code = lambda p: p.endswith(CODE_EXT) and not is_test_path(p)  # noqa: E731
+    problems = []
+    asked = t.get("kind") == "remove" or REMOVAL_ASKED.search(f"{t.get('title', '')} {t.get('steps', '')}")
+    if not asked:
+        kept = Counter(ln for p, ls in added.items() if code(p) for ln in ls)  # moved code is not lost
+        for p, ls in removed.items():
+            if not code(p):
+                continue
+            lost = []
+            for ln in ls:
+                if len(ln) < 4:
+                    continue
+                if kept[ln] > 0:
+                    kept[ln] -= 1
+                else:
+                    lost.append(ln)
+            net = len(lost) - sum(1 for ln in added.get(p, []) if len(ln) >= 4)
+            if net >= cap:
+                problems.append(f"{p}: {len(lost)} existing lines were deleted and this task does not ask for that. Put them back "
+                                "and add to them. First ones:\n    " + "\n    ".join(x[:120] for x in lost[:6]))
+    for p, ls in added.items():
+        if not code(p):
+            continue
+        for ln in ls:
+            if EMPTY_HANDLER.search(ln):
+                problems.append(f"{p}: this control does nothing when used; connect it to the real action: {ln[:120]}")
+            elif NOT_DONE.search(ln):
+                problems.append(f"{p}: says it is not finished; implement it: {ln[:120]}")
+    created = [p for p, s in status.items() if s == "A" and p.endswith(UI_EXT) and not is_test_path(p)]
+    if created and [f for f in t.get("files") or [] if f not in created]:  # there is an existing file to show it in
+        for p in created:
+            stem = Path(p).stem if Path(p).stem != "index" else Path(p).parent.name
+            rx = re.compile(r"""['"](?:[^'"]*/)?""" + re.escape(stem) + r"""(?:\.\w+)?['"]""")
+            if not any(f != p and code(f) and rx.search(_text(ctx, f)) for f in ctx.files()):
+                problems.append(f"{p}: no page or component imports it, so nobody will ever see it; use it where the task says")
+    return problems
+
+
+def _text(ctx, rel: str) -> str:
+    try:
+        return (Path(ctx.root) / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+TYPE_ERROR = re.compile(r"([\w@./\[\]$-]+\.[cm]?[jt]sx?)(?:\((\d+),\d+\)|:(\d+):\d+)(?::| -) error (TS\d+): (.*)")
+
+
+def type_errors(ctx) -> dict[str, list[str]] | None:
+    """The project's own type check: {error without its line number: [places]}. None when there is none or it did not run."""
+    cmd = ctx.tc.get("typecheck")
+    if not cmd:
+        return None
+    r = ctx.sh(cmd, 300)
+    out: dict[str, list[str]] = {}
+    for f, a, b, code, msg in TYPE_ERROR.findall(re.sub(r"\x1b\[[0-9;]*m", "", r.out)):
+        out.setdefault(f"{f} {code} {msg.strip()[:200]}", []).append(f"{f}:{a or b}: {code}: {msg.strip()[:300]}")
+    return None if r.code != 0 and not out else out
+
+
+def new_type_errors(ctx) -> list[str]:
+    before = ctx.state.get("type_baseline")
+    if before is None:
+        return []
+    return [p for k, places in (type_errors(ctx) or {}).items() for p in places[int(before.get(k, 0)):]]
 
 
 def lint(ctx, paths: list[str]) -> tuple[bool, str]:
